@@ -8,3 +8,9 @@ converter = type=http-request, pattern=^http://converter\.local(/|/file/_start_/
 
 [MITM]
 hostname = %APPEND% converter.local
+
+[Host]
+converter.local = 127.0.0.1
+
+[Rule]
+DOMAIN,converter.local,DIRECT
