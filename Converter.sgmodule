@@ -1,0 +1,10 @@
+#!name=Converter (本地转换器)
+#!desc=拦截 converter.local 链接, 在手机上把 Loon 插件 / QX 重写 / 规则集转成 Surge 格式。链接格式见 README。
+#!author=Muse
+#!arguments=script_url:https://raw.githubusercontent.com/Qihua1/reka-rules/main/converter/converter.js
+
+[Script]
+converter = type=http-request, pattern=^http://converter\.local/file/_start_/, timeout=60, script-path={{{script_url}}}
+
+[MITM]
+hostname = %APPEND% converter.local
