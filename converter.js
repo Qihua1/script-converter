@@ -1,5 +1,5 @@
 // Converter - 本地脚本版模块/规则集转换器 (Surge)
-// 拦截 http://converter.local/file/_start_/<源URL>/_end_/<文件名>?type=...&target=...
+// 拦截 http://converter.hub/file/_start_/ (converter.local 为兼容别名) <源URL>/_end_/<文件名>?type=...&target=...
 // 拉取源文件, 转换后直接返回, 转换全程在手机上完成。
 // type: surge-module (Loon plugin / QX rewrite 自动识别) | rule-set
 // target: surge (默认) | loon | qx | clash (rule-set 时有效)
@@ -22,7 +22,7 @@
 
   // 解析 converter.local 链接 -> {src, filename, params} 或 null
   function parseConverterUrl(url) {
-    var m = String(url || '').match(/^https?:\/\/converter\.local\/file\/_start_\/(.+?)\/_end_\/([^?#]+)(?:\?([^#]*))?/);
+    var m = String(url || '').match(/^https?:\/\/converter\.(?:hub|local)\/file\/_start_\/(.+?)\/_end_\/([^?#]+)(?:\?([^#]*))?/);
     if (!m) return null;
     var src = m[1];
     try { src = decodeURIComponent(src); } catch (e) {}
@@ -343,7 +343,7 @@
   }
 
 
-  // ---------- 网页操作界面 (http://converter.local/) ----------
+  // ---------- 网页操作界面 (http://converter.hub/) ----------
   var INDEX_HTML = [
 '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
 '<meta name="viewport" content="width=device-width,initial-scale=1">',
@@ -382,7 +382,7 @@
 'else if(target==="clash")name=name.replace(/\\.[^.]+$/,"")+".yaml";',
 'else if(!/\\.list$/i.test(name))name=name.replace(/\\.[^.]+$/,"")+".list";',
 'var q="?type="+type+"&target="+target+(policy?"&policy="+encodeURIComponent(policy):"");',
-'var link=src?("http://converter.local/file/_start_/"+src+"/_end_/"+name+q):"";',
+'var link=src?("http://converter.hub/file/_start_/"+src+"/_end_/"+name+q):"";',
 'document.getElementById("out").value=link;return link;}',
 '["src","type","target","policy"].forEach(function(id){',
 'document.getElementById(id).addEventListener("input",gen);',
@@ -397,36 +397,56 @@
   ].join('\n');
 
   function isIndexUrl(url) {
-    return /^https?:\/\/converter\.local\/?(\?[^#]*)?(#.*)?$/.test(String(url || ''));
+    return /^https?:\/\/converter\.(hub|local)\/(edit\/)?(\?[^#]*)?(#.*)?$/.test(String(url || '')) || /^https?:\/\/converter\.(hub|local)(\?[^#]*)?$/.test(String(url || ''));
   }
 
   // ---------- Surge 运行环境 ----------
+  var HTML_HEADERS = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST,GET,OPTIONS,PUT,DELETE',
+    'Access-Control-Allow-Headers': 'Origin, X-Requested-With, Content-Type, Accept' };
+  var TEXT_HEADERS = { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*' };
+
+  function isReloadUrl(url) {
+    return /^https?:\/\/converter\.(hub|local)\/reload/.test(String(url || ''));
+  }
+
   function main() {
     var url = (typeof $request !== 'undefined' && $request.url) || '';
+    if (isReloadUrl(url)) {
+      $done({ response: { status: 200, headers: HTML_HEADERS,
+        body: '<meta charset="UTF-8"><h1>Converter 已就绪</h1><p>更新模块后若页面没变化, 请杀掉 Surge 后台重新打开, 再访问 <a href="http://converter.hub/">converter.hub</a>。</p><a href="surge://">点此打开 Surge</a>' } });
+      return;
+    }
     if (isIndexUrl(url)) {
-      $done({ response: { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' }, body: INDEX_HTML } });
+      $done({ response: { status: 200, headers: HTML_HEADERS, body: INDEX_HTML } });
       return;
     }
     var parsed = parseConverterUrl(url);
-    if (!parsed) { $done({}); return; }
-    $httpClient.get({ url: parsed.src, timeout: 30 }, function (error, response, data) {
+    if (!parsed) {
+      // 不能 $done({}) 放行: 假域名不存在, 放行只会一直转圈/无反应
+      $done({ response: { status: 404, headers: HTML_HEADERS,
+        body: '<meta charset="UTF-8"><h1>Converter: 路径不对</h1><p>操作界面在 <a href="http://converter.hub/">http://converter.hub/</a></p>' } });
+      return;
+    }
+    $httpClient.get({ url: parsed.src, timeout: 60, headers: { 'User-Agent': 'converter/1.0.0' } }, function (error, response, data) {
       if (error || !data) {
-        $done({ response: { status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        $done({ response: { status: 502, headers: TEXT_HEADERS,
           body: '# Converter 拉取源文件失败: ' + (error || 'empty') + '\n# ' + parsed.src } });
         return;
       }
       try {
         var result = convert(data, parsed.params);
-        $done({ response: { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: result.text } });
+        $done({ response: { status: 200, headers: TEXT_HEADERS, body: result.text } });
       } catch (e) {
-        $done({ response: { status: 500, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        $done({ response: { status: 500, headers: TEXT_HEADERS,
           body: '# Converter 转换异常: ' + e.message } });
       }
     });
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { parseConverterUrl: parseConverterUrl, isIndexUrl: isIndexUrl, INDEX_HTML: INDEX_HTML, convert: convert,
+    module.exports = { parseConverterUrl: parseConverterUrl, isIndexUrl: isIndexUrl, isReloadUrl: isReloadUrl, INDEX_HTML: INDEX_HTML, convert: convert,
       convertLoonPlugin: convertLoonPlugin, convertQxRewrite: convertQxRewrite, convertRuleSet: convertRuleSet };
   } else {
     main();

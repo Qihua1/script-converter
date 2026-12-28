@@ -6,18 +6,19 @@
 
 1. 把 `converter.js` 放到一个 Surge 能拉到的地址（自己的 GitHub 仓库 raw 链接即可）。
 2. 在 Surge 里安装 `Converter.sgmodule`，参数 `script_url` 改成上一步的链接（默认指向示例仓库）。
-3. 开启模块。`converter.local` 已加入 MITM hostname（链接用 http 时其实不解密也行，保留兼容 https 写法）。
+3. 开启模块。模块带 `[General] force-http-engine-hosts = %APPEND% converter.hub, *.converter.hub` 把假域名强制送进 Surge 的 HTTP 引擎（这是 Script Hub 拦截 script.hub 的关键机制），并把域名加入 MITM hostname 以兼容 https 写法。不要给 converter.hub 加 `[Host]` 指向 127.0.0.1 或 DIRECT 规则，那样请求会去连本机不存在的服务、页面无反应。
+4. 更新模块后若页面没变化，杀掉 Surge 后台重新打开再试（模块脚本有缓存）。
 
 ## 网页操作界面
 
-模块开启后，在浏览器打开 **http://converter.local/**（不存在的域名，由模块脚本拦截返回页面，仿 Script Hub）：填源链接、选类型（模块/规则集）、目标平台、策略，页面自动生成转换链接，可一键复制或一键导入 Surge（`surge:///install-module?url=`）。
+模块开启后，在浏览器打开 **http://converter.hub/**（不存在的域名，由模块脚本拦截返回页面，仿 Script Hub）：填源链接、选类型（模块/规则集）、目标平台、策略，页面自动生成转换链接，可一键复制或一键导入 Surge（`surge:///install-module?url=`）。
 
 转换链接被 Surge 拉取时，脚本实时拉取上游源文件并转换，上游更新后下次拉取自动是新版，无需重新生成链接。
 
 ## 链接格式
 
 ```
-http://converter.local/file/_start_/<源文件URL>/_end_/<文件名>?type=<类型>&target=<目标>
+http://converter.hub/file/_start_/<源文件URL>/_end_/<文件名>?type=<类型>&target=<目标>
 ```
 
 - `<源文件URL>`：原始插件/重写/规则集的完整 URL，原样拼进去即可（仿 Script Hub 的 `_start_/_end_` 界定方式，源 URL 带自己的参数也不怕）。
@@ -33,25 +34,25 @@ http://converter.local/file/_start_/<源文件URL>/_end_/<文件名>?type=<类�
 Loon 插件转 Surge 模块（在 Surge 模块页用这个链接安装）：
 
 ```
-http://converter.local/file/_start_/https://raw.githubusercontent.com/fmz200/wool_scripts/main/Loon/plugin/blockAds.plugin/_end_/blockAds.sgmodule?type=surge-module&target=surge
+http://converter.hub/file/_start_/https://raw.githubusercontent.com/fmz200/wool_scripts/main/Loon/plugin/blockAds.plugin/_end_/blockAds.sgmodule?type=surge-module&target=surge
 ```
 
 QX 重写转 Surge 模块：
 
 ```
-http://converter.local/file/_start_/https://example.com/rewrite.conf/_end_/rewrite.sgmodule?type=surge-module
+http://converter.hub/file/_start_/https://example.com/rewrite.conf/_end_/rewrite.sgmodule?type=surge-module
 ```
 
 Clash 规则集转 Surge 规则集（在配置里 `RULE-SET,<链接>,策略` 引用）：
 
 ```
-http://converter.local/file/_start_/https://example.com/rules.yaml/_end_/rules.list?type=rule-set&target=surge
+http://converter.hub/file/_start_/https://example.com/rules.yaml/_end_/rules.list?type=rule-set&target=surge
 ```
 
 Surge 规则集转 QX：
 
 ```
-http://converter.local/file/_start_/https://example.com/rules.list/_end_/rules.list?type=rule-set&target=qx&policy=proxy
+http://converter.hub/file/_start_/https://example.com/rules.list/_end_/rules.list?type=rule-set&target=qx&policy=proxy
 ```
 
 ## 支持范围
@@ -61,6 +62,13 @@ http://converter.local/file/_start_/https://example.com/rules.list/_end_/rules.l
 - **规则集互转**：Surge / Loon / QX / Clash 基础类型（DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6、GEOIP、USER-AGENT、FINAL/MATCH）。
 
 转换不了的行不会静默丢失：会以注释形式附在产物末尾「Converter 警告」里。
+
+## 打不开排查
+
+- 浏览器打开的是 **http://converter.hub/**（带 http://，不要用 https 搜索框搜词）。旧域名 converter.local 仍兼容，但 `.local` 是 mDNS 后缀，iOS 可能绕过代理走局域网解析，所以主域名改用 converter.hub。
+- 确认 Surge 是当前 VPN、模块已启用且是最新版（模块页更新后杀后台重开）。
+- https 打开需 MITM 开启且 CA 已信任；http 打开不需要解密。
+- 页面能开但转换链接失败：看返回的注释行（拉取失败/转换异常），多为源站当前网络拉不到。
 
 ## 注意
 
