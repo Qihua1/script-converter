@@ -8,6 +8,12 @@
 2. 在 Surge 里安装 `Converter.sgmodule`，参数 `script_url` 改成上一步的链接（默认指向示例仓库）。
 3. 开启模块。`converter.local` 已加入 MITM hostname（链接用 http 时其实不解密也行，保留兼容 https 写法）。
 
+## 网页操作界面
+
+模块开启后，在浏览器打开 **http://converter.local/**（不存在的域名，由模块脚本拦截返回页面，仿 Script Hub）：填源链接、选类型（模块/规则集）、目标平台、策略，页面自动生成转换链接，可一键复制或一键导入 Surge（`surge:///install-module?url=`）。
+
+转换链接被 Surge 拉取时，脚本实时拉取上游源文件并转换，上游更新后下次拉取自动是新版，无需重新生成链接。
+
 ## 链接格式
 
 ```

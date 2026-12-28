@@ -342,9 +342,71 @@
     return convertLoonPlugin(text, params);
   }
 
+
+  // ---------- 网页操作界面 (http://converter.local/) ----------
+  var INDEX_HTML = [
+'<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">',
+'<meta name="viewport" content="width=device-width,initial-scale=1">',
+'<title>Converter 本地转换器</title>',
+'<style>body{font-family:-apple-system,sans-serif;margin:0;padding:20px;background:#f5f5f7;color:#1d1d1f}',
+'.card{max-width:640px;margin:0 auto;background:#fff;border-radius:16px;padding:24px;box-shadow:0 2px 12px rgba(0,0,0,.08)}',
+'h1{font-size:22px;margin:0 0 4px}.sub{color:#86868b;font-size:13px;margin-bottom:20px}',
+'label{display:block;font-size:13px;font-weight:600;margin:16px 0 6px}',
+'input,select,textarea{width:100%;box-sizing:border-box;padding:10px;border:1px solid #d2d2d7;border-radius:10px;font-size:15px}',
+'textarea{height:90px;word-break:break-all;font-size:13px}',
+'.row{display:flex;gap:12px}.row>div{flex:1}',
+'button{flex:1;padding:12px;border:0;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer}',
+'#copy{background:#0071e3;color:#fff}#import{background:#34c759;color:#fff}',
+'.btns{display:flex;gap:12px;margin-top:16px}.tip{color:#86868b;font-size:12px;margin-top:14px;line-height:1.6}</style></head>',
+'<body><div class="card"><h1>Converter 本地转换器</h1>',
+'<div class="sub">转换在手机本地完成，链接每次拉取时实时拉上游源文件转换，随上游更新。</div>',
+'<label>源链接（Loon 插件 / QX 重写 / 规则集 URL）</label>',
+'<input id="src" placeholder="https://raw.githubusercontent.com/.../blockAds.plugin">',
+'<div class="row"><div><label>类型</label><select id="type">',
+'<option value="surge-module">模块</option><option value="rule-set">规则集</option></select></div>',
+'<div><label>目标平台</label><select id="target">',
+'<option value="surge">Surge</option><option value="loon">Loon</option>',
+'<option value="qx">Quantumult X</option><option value="clash">Clash</option></select></div></div>',
+'<label>策略（规则集转 QX/Clash 时写入，可选）</label>',
+'<input id="policy" placeholder="PROXY">',
+'<label>生成链接</label><textarea id="out" readonly></textarea>',
+'<div class="btns"><button id="copy">一键复制</button><button id="import">一键导入 Surge</button></div>',
+'<div class="tip">模块链接在 Surge 模块页安装；规则集链接在配置里以 RULE-SET 引用。',
+'目标平台仅规则集时有效，模块固定转 Surge。</div>',
+'</div><script>',
+'function gen(){var src=document.getElementById("src").value.trim();',
+'var type=document.getElementById("type").value,target=document.getElementById("target").value;',
+'var policy=document.getElementById("policy").value.trim();',
+'var name=(src.split("/").pop()||"converted").split("?")[0];',
+'if(type==="surge-module")name=name.replace(/\\.(plugin|conf|txt)$/i,"")+".sgmodule";',
+'else if(target==="clash")name=name.replace(/\\.[^.]+$/,"")+".yaml";',
+'else if(!/\\.list$/i.test(name))name=name.replace(/\\.[^.]+$/,"")+".list";',
+'var q="?type="+type+"&target="+target+(policy?"&policy="+encodeURIComponent(policy):"");',
+'var link=src?("http://converter.local/file/_start_/"+src+"/_end_/"+name+q):"";',
+'document.getElementById("out").value=link;return link;}',
+'["src","type","target","policy"].forEach(function(id){',
+'document.getElementById(id).addEventListener("input",gen);',
+'document.getElementById(id).addEventListener("change",gen);});',
+'document.getElementById("copy").onclick=function(){var l=gen();if(!l)return;',
+'var t=document.getElementById("out");t.select();',
+'if(navigator.clipboard)navigator.clipboard.writeText(l);else document.execCommand("copy");',
+'this.textContent="已复制";var b=this;setTimeout(function(){b.textContent="一键复制";},1500);};',
+'document.getElementById("import").onclick=function(){var l=gen();if(!l)return;',
+'location.href="surge:///install-module?url="+encodeURIComponent(l);};',
+'gen();</script></body></html>'
+  ].join('\n');
+
+  function isIndexUrl(url) {
+    return /^https?:\/\/converter\.local\/?(\?[^#]*)?(#.*)?$/.test(String(url || ''));
+  }
+
   // ---------- Surge 运行环境 ----------
   function main() {
     var url = (typeof $request !== 'undefined' && $request.url) || '';
+    if (isIndexUrl(url)) {
+      $done({ response: { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' }, body: INDEX_HTML } });
+      return;
+    }
     var parsed = parseConverterUrl(url);
     if (!parsed) { $done({}); return; }
     $httpClient.get({ url: parsed.src, timeout: 30 }, function (error, response, data) {
@@ -364,7 +426,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { parseConverterUrl: parseConverterUrl, convert: convert,
+    module.exports = { parseConverterUrl: parseConverterUrl, isIndexUrl: isIndexUrl, INDEX_HTML: INDEX_HTML, convert: convert,
       convertLoonPlugin: convertLoonPlugin, convertQxRewrite: convertQxRewrite, convertRuleSet: convertRuleSet };
   } else {
     main();
