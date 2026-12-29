@@ -462,5 +462,30 @@ function runPlatform(globals) {
   });
   ok(arg.response.status === 404, 'unknown path 404');
 
+
+  // 自定义命名/分类: name=/category= 覆盖产物 meta, 规则集忽略
+  const META_SRC = '#!name=原名\n#!category=原分类\n[Rule]\nDOMAIN,a.com,REJECT\n';
+  for (const t of ['surge', 'loon', 'shadowrocket']) {
+    const mr = c.convert(META_SRC, { type: 'module', target: t, source: 'loon', name: '我的模块', category: '去广告' });
+    has(mr.text, '#!name=我的模块', 'custom name -> ' + t);
+    has(mr.text, '#!category=去广告', 'custom category -> ' + t);
+    ok(!mr.text.includes('原名') && !mr.text.includes('原分类'), 'custom meta replaces original -> ' + t);
+  }
+  const mq = c.convert(META_SRC, { type: 'module', target: 'qx', source: 'loon', name: '我的模块', category: '去广告' });
+  has(mq.text, '# 我的模块', 'custom name -> qx header');
+  has(mq.text, '# 分类: 去广告', 'custom category -> qx header');
+  const mOnly = c.convert(META_SRC, { type: 'module', target: 'surge', source: 'loon', name: '只改名' });
+  has(mOnly.text, '#!name=只改名', 'custom name only');
+  has(mOnly.text, '#!category=原分类', 'category kept when not overridden');
+  const mRs = c.convert('DOMAIN-SUFFIX,a.com\n', { type: 'rule-set', target: 'surge', name: 'x', category: 'y' });
+  ok(mRs.text === 'DOMAIN-SUFFIX,a.com\n', 'rule-set ignores name/category');
+  const mUrl = c.parseConverterUrl('http://converter.hub/file/_start_/https://x/a.plugin/_end_/a.sgmodule?type=module&target=surge&name=' +
+    encodeURIComponent('我的 模块') + '&category=' + encodeURIComponent('去广告'));
+  ok(mUrl.params.name === '我的 模块' && mUrl.params.category === '去广告', 'name/category params parsed');
+  has(c.INDEX_HTML, 'id="modName"', 'frontend has module name input');
+  has(c.INDEX_HTML, 'id="modCategory"', 'frontend has category input');
+  has(c.INDEX_HTML, '&name=', 'frontend link carries name param');
+  has(c.INDEX_HTML, '&category=', 'frontend link carries category param');
+
   console.log('\n全部 ' + n + ' 项断言通过');
 })().catch(e => { console.error(e); process.exit(1); });

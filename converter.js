@@ -10,7 +10,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2026-12-29.1';
+  var VERSION = '2026-12-29.2';
   var JSON_HELPER = 'https://raw.githubusercontent.com/Qihua1/reka-rules/main/modules/blockAds-json.js';
   var QX_HELPER = 'https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js';
 
@@ -972,6 +972,7 @@
     function sub(str) { return fromInternal(str, 'qx', defaults, warnings); }
     var out = [], extraRewrite = [], taskLines = [];
     out.push('# ' + (model.meta.name || 'Converted Rewrite'));
+    if (model.meta.category) out.push('# 分类: ' + model.meta.category);
     if (model.meta.desc) out.push('# ' + model.meta.desc);
     out.push('# 由 Converter 本地转译');
     if (model.mitm.length) out.push('hostname = ' + model.mitm.join(', '));
@@ -1116,8 +1117,14 @@
     return emitSurgeLike(model, target === 'shadowrocket' ? 'shadowrocket' : 'surge');
   }
 
-  function convertModule(text, source, target, filename) {
+  function convertModule(text, source, target, filename, overrides) {
     var model = parseModule(text, source, filename);
+    // 自定义命名/分类: 链接 name=/category= 参数覆盖产物 meta
+    if (overrides) {
+      var cleanMeta = function (v) { return String(v || '').replace(/[\r\n]+/g, ' ').trim(); };
+      if (cleanMeta(overrides.name)) model.meta.name = cleanMeta(overrides.name);
+      if (cleanMeta(overrides.category)) model.meta.category = cleanMeta(overrides.category);
+    }
     var result = emitModule(model, target || 'surge');
     result.sourceFormat = model.sourceFormat;
     result.target = target || 'surge';
@@ -1211,7 +1218,7 @@
     if (!target && typeTarget[type]) target = typeTarget[type];
     if (!target) target = 'surge';
     var srcName = params.src ? String(params.src).split(/[?#]/)[0].split('/').pop() : '';
-    return convertModule(text, source, target, srcName);
+    return convertModule(text, source, target, srcName, { name: params.name, category: params.category });
   }
 
   // ---------- 网页操作界面 ----------
@@ -1266,6 +1273,7 @@
 '#toast{position:fixed;left:50%;bottom:calc(28px + env(safe-area-inset-bottom));transform:translate(-50%,16px);background:var(--toast-bg);color:var(--toast-text);font-size:14px;font-weight:500;padding:11px 20px;border-radius:999px;opacity:0;pointer-events:none;transition:opacity .25s,transform .25s;box-shadow:0 8px 28px rgba(0,0,0,.22);z-index:9}',
 '#toast.show{opacity:1;transform:translate(-50%,0)}',
 '.hidden{display:none}',
+'.duo{display:grid;grid-template-columns:1fr 1fr;gap:10px}',
 '#previewBtn{flex:1;background:var(--fill);color:var(--accent)}',
 '.preview{margin-top:16px;border:1px solid var(--line);border-radius:14px;overflow:hidden}',
 '.preview-head{display:flex;align-items:center;gap:8px;padding:11px 14px;background:var(--fill);font-size:12.5px;color:var(--muted)}',
@@ -1301,6 +1309,10 @@
 '</div>',
 '<div id="policyRow" class="hidden"><label for="policy">策略</label>',
 '<div class="field"><input id="policy" placeholder="PROXY" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>',
+'<div id="metaRow"><div class="duo"><div><label for="modName">模块名称（可选）</label>',
+'<div class="field"><input id="modName" placeholder="留空用原名" autocomplete="off" spellcheck="false"></div></div>',
+'<div><label for="modCategory">分类（可选）</label>',
+'<div class="field"><input id="modCategory" placeholder="如: 去广告" autocomplete="off" spellcheck="false"></div></div></div></div>',
 '<label>生成链接</label>',
 '<div class="out" id="out">填入源链接后自动生成</div>',
 '<div class="btns"><button id="previewBtn" disabled>预览</button><button id="copy" disabled>复制链接</button><button id="import" disabled>导入 Surge</button></div>',
@@ -1318,11 +1330,11 @@
 'if(/\.plugin$/.test(s))return"Loon 插件";if(/\.sgmodule$/.test(s))return"Surge 模块";',
 'if(/\.module$/.test(s))return"Shadowrocket 模块";if(/\.(list|yaml|yml)$/.test(s))return"规则集";',
 'if(/\.conf$/.test(s))return"Quantumult X 重写";return"";}',
-'function gen(){var src=$("src").value.trim(),type=state.type,target=state.target,source=state.source,policy=$("policy").value.trim();',
+'function gen(){var src=$("src").value.trim(),type=state.type,target=state.target,source=state.source,policy=$("policy").value.trim(),modName=$("modName").value.trim(),modCategory=$("modCategory").value.trim();',
 'if(type==="module"&&target==="clash")target="surge";',
 'var name=(src.split("/").pop()||"converted").split("?")[0].replace(/\.[^.]+$/,"")||"converted";',
 'name+=type==="rule-set"?(target==="clash"?".yaml":".list"):EXT[target];',
-'var q="?type="+type+"&target="+target+(source!=="auto"?"&source="+source:"")+(policy?"&policy="+encodeURIComponent(policy):"");',
+'var q="?type="+type+"&target="+target+(source!=="auto"?"&source="+source:"")+(type==="rule-set"&&policy?"&policy="+encodeURIComponent(policy):"")+(type==="module"&&modName?"&name="+encodeURIComponent(modName):"")+(type==="module"&&modCategory?"&category="+encodeURIComponent(modCategory):"");',
 'var link=src?("http://converter.hub/file/_start_/"+src+"/_end_/"+name+q):"";',
 'var out=$("out");out.textContent=link||"填入源链接后自动生成";out.className="out"+(link?" ready":"");',
 '$("tip").textContent=link?TIPS[target]:"";',
@@ -1341,11 +1353,11 @@
 'if(after)after();gen();});}',
 'pick("typeSeg","type",function(){',
 '$("clashBtn").disabled=state.type!=="rule-set";',
-'$("policyRow").className=state.type==="rule-set"?"":"hidden";',
+'$("policyRow").className=state.type==="rule-set"?"":"hidden";$("metaRow").className=state.type==="module"?"":"hidden";',
 'if(state.type==="module"&&state.target==="clash"){state.target="surge";',
 'Array.prototype.forEach.call($("targetGrid").children,function(c){c.className=c.getAttribute("data-v")==="surge"?"on":"";});}});',
 'pick("sourcePills","source");pick("targetGrid","target");',
-'$("src").addEventListener("input",gen);$("policy").addEventListener("input",gen);',
+'$("src").addEventListener("input",gen);$("policy").addEventListener("input",gen);$("modName").addEventListener("input",gen);$("modCategory").addEventListener("input",gen);',
 '$("clear").onclick=function(){$("src").value="";gen();$("src").focus();};',
 'var toastTimer=null;',
 'function toast(msg){var t=$("toast");t.textContent=msg;t.className="show";',
