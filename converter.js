@@ -630,7 +630,7 @@
       scripts.push({ name: 'conv-json' + sIdx, kind: 'http-' + op.kind, pattern: op.pattern,
         scriptPath: JSON_HELPER, requiresBody: requiresBody !== false, timeout: '60',
         enableArg: op.enableArg || '',
-        argument: JSON.stringify({ op: helperOp, expr: expr }), cronexp: '' });
+        argument: JSON.stringify(helperOp === 'url_replace' ? { op: helperOp, expr: expr, pattern: op.pattern } : { op: helperOp, expr: expr }), cronexp: '' });
     }
     model.jsonOps.forEach(function (op) {
       if (op.op === 'mock' || op.op === 'mock_file') {
