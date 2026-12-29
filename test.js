@@ -489,6 +489,44 @@ function runPlatform(globals) {
     $request: { url: CONV_URL }
   });
   ok(notes.length === 1 && notes[0][0] === 'Converter' && notes[0][1] === '转换成功', 'notify qx via $notify');
+  // 通知开关: 链接 notify=0 关; 模块参数 $argument.notify 关 (对象/JSON字符串/裸字符串);
+  // 模块参数是总开关, 链接 notify=1 也盖不过; 前端有开关且生成链接带 notify=
+  ok(c.isNotifyEnabled({}) && c.isNotifyEnabled({ notify: '1' }) &&
+     !c.isNotifyEnabled({ notify: '0' }) && !c.isNotifyEnabled({ notify: 'false' }), 'isNotifyEnabled link param');
+  has(c.INDEX_HTML, 'id="notifySeg"', 'index notify toggle');
+  has(c.INDEX_HTML, '&notify="+state.notify', 'index link carries notify');
+  for (const [label, extra, url] of [
+    ['link notify=0', {}, CONV_URL + '&notify=0'],
+    ['argument object false', { $argument: { notify: false } }, CONV_URL],
+    ['argument object string false', { $argument: { notify: 'false' } }, CONV_URL],
+    ['argument json string false', { $argument: '{"notify":"false"}' }, CONV_URL],
+    ['argument bare false', { $argument: 'false' }, CONV_URL],
+    ['argument off beats link notify=1', { $argument: { notify: false } }, CONV_URL + '&notify=1']
+  ]) {
+    notes = [];
+    arg = await runPlatform(Object.assign({
+      $request: { url },
+      $notification: { post: (t, s2, b) => notes.push([t, s2, b]) },
+      $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+    }, extra));
+    ok(arg.response.status === 200 && notes.length === 0, 'notify suppressed: ' + label);
+  }
+  notes = [];
+  arg = await runPlatform({
+    $request: { url: CONV_URL + '&notify=1' },
+    $argument: { notify: true },
+    $notification: { post: (t, s2, b) => notes.push([t, s2, b]) },
+    $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+  });
+  ok(notes.length === 1, 'notify on: argument true + link notify=1');
+  // 安装模块带 notify 参数 (QX 无参数靠链接)
+  const fs2 = require('fs');
+  has(fs2.readFileSync(__dirname + '/Converter.sgmodule', 'utf8'), 'notify:true', 'sgmodule notify argument default on');
+  has(fs2.readFileSync(__dirname + '/Converter.sgmodule', 'utf8'), 'argument={"notify":"{{{notify}}}"}', 'sgmodule passes notify to script');
+  has(fs2.readFileSync(__dirname + '/Converter.plugin', 'utf8'), 'notify = switch,true', 'plugin notify switch default on');
+  has(fs2.readFileSync(__dirname + '/Converter.plugin', 'utf8'), '{${notify}}', 'plugin passes notify to script');
+  has(fs2.readFileSync(__dirname + '/Converter.module', 'utf8'), 'notify:true', 'sr module notify argument default on');
+  has(fs2.readFileSync(__dirname + '/Converter.conf', 'utf8'), 'notify=0', 'qx conf documents notify=0 fallback');
   // 未知路径 404 不放行
   arg = await runPlatform({
     $request: { url: 'http://converter.hub/nope' },

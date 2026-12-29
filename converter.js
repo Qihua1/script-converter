@@ -10,7 +10,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2026-12-29.4';
+  var VERSION = '2026-12-29.5';
   var JSON_HELPER = 'https://raw.githubusercontent.com/Qihua1/reka-rules/main/modules/blockAds-json.js';
   var QX_HELPER = 'https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js';
 
@@ -1521,6 +1521,8 @@
 '<div class="field"><input id="modName" placeholder="留空用原名" autocomplete="off" spellcheck="false"></div></div>',
 '<div><label for="modCategory">分类（可选）</label>',
 '<div class="field"><input id="modCategory" placeholder="如: 去广告" autocomplete="off" spellcheck="false"></div></div></div></div>',
+'<label>转换通知</label>',
+'<div class="seg" id="notifySeg"><button data-v="1" class="on">开</button><button data-v="0">关</button></div>',
 '<label>生成链接</label>',
 '<div class="out" id="out">填入源链接后自动生成</div>',
 '<div class="btns"><button id="previewBtn" disabled>预览</button><button id="copy" disabled>复制链接</button><button id="import" disabled>导入 Surge</button></div>',
@@ -1530,7 +1532,7 @@
 '<p class="foot">转换不了的行会以「Converter 警告」注释附在产物末尾，不会静默丢失。<br>Converter 版本 ' + VERSION + '（页面没更新到这个版本就是脚本还没刷新）</p>',
 '</div><div id="toast">已复制</div><script>',
 'var $=function(id){return document.getElementById(id);};',
-'var state={type:"module",source:"auto",target:"surge"};',
+'var state={type:"module",source:"auto",target:"surge",notify:"1"};',
 'var EXT={surge:".sgmodule",loon:".plugin",qx:".conf",shadowrocket:".module",clash:".yaml"};',
 'var NAMES={surge:"Surge",loon:"Loon",qx:"Quantumult X",shadowrocket:"Shadowrocket",clash:"Clash"};',
 'var TIPS={surge:"在 Surge 模块页订阅此链接，或直接导入。",loon:"在 Loon 插件页订阅此链接，或直接导入。",qx:"在 Quantumult X 以重写 / 分流资源订阅此链接，或直接导入。",shadowrocket:"在 Shadowrocket 模块页订阅此链接，或直接导入。",clash:"Clash 无一键导入，复制链接到配置的 rule-providers 引用。"};',
@@ -1542,7 +1544,7 @@
 'if(type==="module"&&target==="clash")target="surge";',
 'var name=(src.split("/").pop()||"converted").split("?")[0].replace(/\.[^.]+$/,"")||"converted";',
 'name+=type==="rule-set"?(target==="clash"?".yaml":".list"):EXT[target];',
-'var q="?type="+type+"&target="+target+(source!=="auto"?"&source="+source:"")+(type==="rule-set"&&policy?"&policy="+encodeURIComponent(policy):"")+(type==="module"&&modName?"&name="+encodeURIComponent(modName):"")+(type==="module"&&modCategory?"&category="+encodeURIComponent(modCategory):"");',
+'var q="?type="+type+"&target="+target+(source!=="auto"?"&source="+source:"")+(type==="rule-set"&&policy?"&policy="+encodeURIComponent(policy):"")+(type==="module"&&modName?"&name="+encodeURIComponent(modName):"")+(type==="module"&&modCategory?"&category="+encodeURIComponent(modCategory):"")+"&notify="+state.notify;',
 'var link=src?("http://converter.hub/file/_start_/"+src+"/_end_/"+name+q):"";',
 'var out=$("out");out.textContent=link||"填入源链接后自动生成";out.className="out"+(link?" ready":"");',
 '$("tip").textContent=link?TIPS[target]:"";',
@@ -1564,7 +1566,7 @@
 '$("policyRow").className=state.type==="rule-set"?"":"hidden";$("metaRow").className=state.type==="module"?"":"hidden";',
 'if(state.type==="module"&&state.target==="clash"){state.target="surge";',
 'Array.prototype.forEach.call($("targetGrid").children,function(c){c.className=c.getAttribute("data-v")==="surge"?"on":"";});}});',
-'pick("sourcePills","source");pick("targetGrid","target");',
+'pick("sourcePills","source");pick("targetGrid","target");pick("notifySeg","notify");',
 '$("src").addEventListener("input",gen);$("policy").addEventListener("input",gen);$("modName").addEventListener("input",gen);$("modCategory").addEventListener("input",gen);',
 '$("clear").onclick=function(){$("src").value="";gen();$("src").focus();};',
 'var toastTimer=null;',
@@ -1679,6 +1681,33 @@
   function isPreviewRequest(params) {
     return !!(params && (params.preview === '1' || params.preview === 'true'));
   }
+  // 通知开关: 默认开。模块参数 notify (Surge/SR #!arguments, Loon [Argument] switch,
+  // 经脚本 argument 传入 $argument.notify) 是总开关, 关了就不弹;
+  // 转换链接 notify=0 也关 (QX 无模块参数, 靠这个; 前端开关生成链接时带上)。
+  function notifyValueOff(v) {
+    return v === false || /^(0|false|off|no)$/i.test(String(v).trim());
+  }
+  function moduleNotifyOff() {
+    try {
+      if (typeof $argument === 'undefined' || $argument == null) return false;
+      var a = $argument;
+      if (typeof a === 'string') {
+        var t = a.trim();
+        if (t[0] === '{') { try { a = JSON.parse(t); } catch (e) { return false; } }
+        else {
+          var m = t.match(/(?:^|[&,;])\s*notify\s*=\s*([^&,;]+)/i);
+          if (m) return notifyValueOff(m[1]);
+          return notifyValueOff(t); // 裸字符串 argument 如 "false" 
+        }
+      }
+      if (a && typeof a === 'object' && 'notify' in a) return notifyValueOff(a.notify);
+    } catch (e) {}
+    return false;
+  }
+  function isNotifyEnabled(params) {
+    if (params && 'notify' in params && notifyValueOff(params.notify)) return false;
+    return !moduleNotifyOff();
+  }
   function targetLabel(params) {
     params = params || {};
     var target = String(params.target || '').toLowerCase();
@@ -1698,6 +1727,7 @@
   }
   function notifyConversion(parsed, ok, detail) {
     if (!parsed || isPreviewRequest(parsed.params)) return; // 前端预览不弹, 避免刷屏
+    if (!isNotifyEnabled(parsed.params)) return; // 通知开关关了不弹
     var body = sourceFileName(parsed.src) + ' → ' + targetLabel(parsed.params) +
       (detail ? '，' + detail : '');
     notify('Converter', ok ? '转换成功' : '转换失败', body);
@@ -1749,6 +1779,7 @@
       convertRuleSet: convertRuleSet, detectFormat: detectFormat,
       parseModule: parseModule, emitModule: emitModule, detectPlatform: detectPlatform,
       notify: notify, notifyConversion: notifyConversion, isPreviewRequest: isPreviewRequest,
+      isNotifyEnabled: isNotifyEnabled,
       // 兼容旧导出
       convertLoonPlugin: function (text) { return convertModule(text, 'loon', 'surge'); },
       convertQxRewrite: function (text) { return convertModule(text, 'qx', 'surge'); }

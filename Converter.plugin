@@ -5,9 +5,12 @@
 #!homepage=https://github.com/Qihua1/script-converter
 #!openurl=http://converter.hub/
 
+[Argument]
+notify = switch,true,type=boolean,tag=转换通知,desc=转换成功/失败时弹系统通知 (关掉不弹)
+
 [Script]
-request if ${url} ~= /^https?:\/\/converter\.(hub|local)\/($|edit\/|reload)/i then script("https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js") with tag="Converter: 前端", timeout=120
-request if ${url} ~= /^https?:\/\/converter\.(hub|local)\/file\/_start_\/.+/i then script("https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js") with tag="Converter: 转换", timeout=300
+request if ${url} ~= /^https?:\/\/converter\.(hub|local)\/($|edit\/|reload)/i then script("https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js", {${notify}}) with tag="Converter: 前端", timeout=120
+request if ${url} ~= /^https?:\/\/converter\.(hub|local)\/file\/_start_\/.+/i then script("https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js", {${notify}}) with tag="Converter: 转换", timeout=300
 
 [MITM]
 hostname = converter.hub, *.converter.hub, converter.local, *.converter.local

@@ -2,13 +2,15 @@
 #!desc=http://converter.hub/ 网页操作界面, /file/ 链接实时拉上游源文件在手机上互转 (Surge/Loon/QX/Shadowrocket 模块互转, 规则集互转 Clash)。浏览器打开 http://converter.hub/ 使用。
 #!author=Muse
 #!category=工具
+#!arguments=notify:true
+#!arguments-desc=notify:\n转换通知开关, true 开 / false 关
 
 [General]
 force-http-engine-hosts = %APPEND% converter.hub, *.converter.hub, converter.local, *.converter.local
 
 [Script]
-Converter: 前端 = type=http-request, pattern=^https?:\/\/converter\.(hub|local)\/($|edit\/|reload), timeout=120, script-path=https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js
-Converter: 转换 = type=http-request, pattern=^https?:\/\/converter\.(hub|local)\/file\/_start_\/.+, timeout=300, script-path=https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js
+Converter: 前端 = type=http-request, pattern=^https?:\/\/converter\.(hub|local)\/($|edit\/|reload), timeout=120, script-path=https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js, argument={"notify":"{{{notify}}}"}
+Converter: 转换 = type=http-request, pattern=^https?:\/\/converter\.(hub|local)\/file\/_start_\/.+, timeout=300, script-path=https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js, argument={"notify":"{{{notify}}}"}
 
 [MITM]
 hostname = %APPEND% converter.hub, *.converter.hub, converter.local, *.converter.local
