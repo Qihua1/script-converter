@@ -1,5 +1,5 @@
 #!name=Converter (本地转换器)
-#!desc=http://converter.hub/ 网页操作界面, /file/ 链接实时拉上游源文件在手机上转换 (Loon 插件 / QX 重写 / 规则集 -> Surge)。浏览器打开 http://converter.hub/ 使用。
+#!desc=http://converter.hub/ 网页操作界面, /file/ 链接实时拉上游源文件在手机上互转 (Surge/Loon/QX/Shadowrocket 模块互转, 规则集互转 Clash)。浏览器打开 http://converter.hub/ 使用。
 #!author=Muse
 #!category=工具
 #!arguments=script_url:https://raw.githubusercontent.com/Qihua1/script-converter/main/converter.js
