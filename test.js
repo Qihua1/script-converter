@@ -487,5 +487,54 @@ function runPlatform(globals) {
   has(c.INDEX_HTML, '&name=', 'frontend link carries name param');
   has(c.INDEX_HTML, '&category=', 'frontend link carries category param');
 
+  // 注释保留: 分类/说明注释挂到下一个条目, 文件头注释放产物头部
+  const QSEARCH = [
+    '##############################################',
+    '# - 墨鱼手记',
+    '# - 如需引用请注明出处',
+    '##############################################',
+    '',
+    'hostname = duckduckgo.com',
+    '',
+    '#>>>>>>>>>>>>>>>>>>>>>>>翻译',
+    '# yd  xxx (有道词典)',
+    '^https:\\/\\/duckduckgo.com\\/\\?q=yd\\+([^&]+).+ url 302 http://dict.youdao.com/search?q=$1',
+    '# trc xxx (Google 译至中)',
+    '^https:\\/\\/duckduckgo.com\\/\\?q=trc\\+([^&]+).+ url 302 https://translate.google.com/#text=$1',
+    '# 尾部注释无条目'
+  ].join('\n');
+  for (const t of ['surge', 'loon', 'qx', 'shadowrocket']) {
+    const cr = c.convert(QSEARCH, { type: 'module', target: t, src: 'https://x/Q-Search.conf' });
+    ok(cr.warnings.length === 0, 'comments qsearch -> ' + t + ' zero warnings');
+    has(cr.text, '# - 墨鱼手记', 'comments header kept -> ' + t);
+    has(cr.text, '#>>>>>>>>>>>>>>>>>>>>>>>翻译\n# yd  xxx (有道词典)\n', 'comments category+desc before item -> ' + t);
+    has(cr.text, '# trc xxx (Google 译至中)', 'comments desc kept -> ' + t);
+    has(cr.text, '# 尾部注释无条目', 'comments trailing kept -> ' + t);
+    ok(!cr.text.includes('##############################################'), 'comments decorative dropped -> ' + t);
+  }
+  // Loon/Surge 源注释: 规则/重写/脚本/参数注释 + 注释掉的规则
+  const LOON_CMT = '#!name=注释样本\n# 文件头说明\n[Argument]\n# 开关说明\nhide = switch,true,tag=隐藏\n' +
+    '[Rule]\n# > 分类一\n# DOMAIN-SUFFIX,off.example.com,REJECT\nDOMAIN-SUFFIX,on.example.com,REJECT\n' +
+    '[Rewrite]\n# > 去广告\n^https://ad\\.example\\.com/ - reject\n' +
+    '[Script]\n# 脚本说明\nresponse if ${url} ~= /^https:\\/\\/api\\.example\\.com\\/x/ then script("https://example.com/x.js") with tag=x\n' +
+    '[Mitm]\n# MITM 说明\nhostname = *.example.com\n';
+  for (const t of ['surge', 'loon', 'qx', 'shadowrocket']) {
+    const cr = c.convert(LOON_CMT, { type: 'module', target: t, source: 'loon' });
+    has(cr.text, '# 文件头说明', 'comments loon header -> ' + t);
+    has(cr.text, '# > 分类一\n# DOMAIN-SUFFIX,off.example.com,REJECT', 'comments loon rule+disabled -> ' + t);
+    has(cr.text, '# > 去广告', 'comments loon rewrite category -> ' + t);
+    has(cr.text, '# 脚本说明', 'comments loon script -> ' + t);
+    has(cr.text, '# MITM 说明', 'comments loon mitm -> ' + t);
+  }
+  const SURGE_CMT = '#!name=S\n[Rule]\n# 规则注释\nDOMAIN,a.com,REJECT\n[URL Rewrite]\n# 重写注释\n^https://ad\\.a\\.com/ - reject\n[MITM]\nhostname = %APPEND% a.com\n';
+  r = c.convert(SURGE_CMT, { target: 'loon' });
+  has(r.text, '# 规则注释\nDOMAIN,a.com,REJECT', 'comments surge rule -> loon');
+  has(r.text, '# 重写注释', 'comments surge rewrite -> loon');
+  // 规则集注释
+  r = c.convert('# > 流媒体\nDOMAIN-SUFFIX,bigo.tv\n# 关键词兜底\nDOMAIN-KEYWORD,bigo\n', { type: 'rule-set', target: 'clash', policy: 'PROXY' });
+  has(r.text, 'payload:\n# > 流媒体\n  - DOMAIN-SUFFIX,bigo.tv,PROXY\n# 关键词兜底', 'comments ruleset -> clash');
+  r = c.convert('# > 流媒体\nDOMAIN-SUFFIX,bigo.tv\n', { type: 'rule-set', target: 'surge' });
+  has(r.text, '# > 流媒体\nDOMAIN-SUFFIX,bigo.tv', 'comments ruleset -> surge');
+
   console.log('\n全部 ' + n + ' 项断言通过');
 })().catch(e => { console.error(e); process.exit(1); });

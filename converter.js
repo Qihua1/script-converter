@@ -10,7 +10,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2026-12-29.2';
+  var VERSION = '2026-12-29.3';
   var JSON_HELPER = 'https://raw.githubusercontent.com/Qihua1/reka-rules/main/modules/blockAds-json.js';
   var QX_HELPER = 'https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js';
 
@@ -39,6 +39,57 @@
   function isCommentOrEmpty(line) {
     var t = String(line).trim();
     return !t || t[0] === '#' || t[0] === ';' || t.indexOf('//') === 0;
+  }
+
+  // 注释保留: 源文件注释行 (分类/说明/注释掉的规则) 挂到下一个条目的 comment 字段,
+  // emit 时在条目前输出; #! 元信息与纯装饰行 (#### / # -) 不保留; ; 与 // 注释统一成 #
+  function commentText(raw) {
+    var t = String(raw).trim();
+    if (!t || t.indexOf('#!') === 0) return null;
+    if (t[0] === '#') return /^[#\s\-=*_~.]+$/.test(t) ? null : t;
+    if (t[0] === ';') { var a = t.replace(/^;+\s?/, ''); return a ? '# ' + a : null; }
+    if (t.indexOf('//') === 0) { var b = t.replace(/^\/\/\s?/, ''); return b ? '# ' + b : null; }
+    return null;
+  }
+  function commentTracker(model) {
+    var pending = [];
+    return {
+      feed: function (raw) {
+        if (!isCommentOrEmpty(raw)) return false;
+        var c = commentText(raw);
+        if (c) pending.push(c);
+        return true;
+      },
+      take: function () { var r = pending; pending = []; return r; },
+      attach: function (item) {
+        if (pending.length && item) item.comment = (item.comment || []).concat(pending);
+        pending = [];
+      },
+      flush: function () {
+        if (pending.length) model.orphanComments.push.apply(model.orphanComments, pending);
+        pending = [];
+      }
+    };
+  }
+  function pushCommented(arr, item, line) {
+    if (item && item.comment) arr.push.apply(arr, item.comment);
+    arr.push(line);
+  }
+  // 字符串数组 (general/hosts/panel/mapLocal) 把注释作为独立行存入
+  function pushTracked(arr, tr, text) {
+    var h = {}; tr.attach(h); pushCommented(arr, h, text);
+  }
+  // 目标格式丢弃条目时, 其注释转入 orphanComments 在产物末尾输出, 不静默丢失
+  function dropComments(items, model) {
+    (items || []).forEach(function (it) {
+      if (it && it.comment) model.orphanComments.push.apply(model.orphanComments, it.comment);
+    });
+  }
+  function preambleComments(parsed, model) {
+    parsed.preamble.forEach(function (raw) {
+      var c = commentText(raw);
+      if (c) model.headerComments.push(c);
+    });
   }
 
   // 内部参数占位统一为 ${name}; 各目标生成时再换写法
@@ -81,7 +132,8 @@
     return {
       meta: {}, args: [], rules: [], urlRewrite: [], bodyRewrite: [],
       headerRewrite: [], jsonOps: [], scripts: [], hosts: [], mitm: [],
-      general: [], mapLocal: [], panel: [], warnings: []
+      general: [], mapLocal: [], panel: [], warnings: [],
+      headerComments: [], orphanComments: [], mitmComments: []
     };
   }
   function argDefaultsMap(model) {
@@ -204,20 +256,27 @@
   }
 
   function parseMitmLines(lines, model) {
+    var tr = commentTracker(model);
     (lines || []).forEach(function (raw) {
+      if (tr.feed(raw)) return;
       var m = raw.trim().match(/^hostname\s*=\s*(.+)$/i);
       if (m) {
+        model.mitmComments.push.apply(model.mitmComments, tr.take());
         m[1].replace(/%(APPEND|INSERT)%/gi, '').split(',').forEach(function (h) {
           h = h.trim(); if (h && model.mitm.indexOf(h) < 0) model.mitm.push(h);
         });
       }
     });
+    tr.flush();
   }
 
   // Surge/Shadowrocket [Script] 行: name = type=..., pattern=..., script-path=...
-  function parseKvScript(line, model) {
+  function parseKvScript(line, model, comment) {
     var m = line.match(/^([^=]+?)\s*=\s*(.+)$/);
-    if (!m) { model.warnings.push('Script 未识别: ' + line); return; }
+    if (!m) {
+      if (comment) model.orphanComments.push.apply(model.orphanComments, comment);
+      model.warnings.push('Script 未识别: ' + line); return;
+    }
     var kv = {};
     // 按 ", key=" 切分, 避免 pattern/argument 内的逗号误切
     m[2].split(/,\s*(?=[\w-]+\s*=)/).forEach(function (p) {
@@ -230,16 +289,16 @@
       scriptPath: kv['script-path'] || '', requiresBody: kv['requires-body'] === 'true',
       argument: kv.argument ? toInternal(kv.argument) : '',
       cronexp: (kv.cronexp || '').replace(/^"|"$/g, ''),
-      timeout: kv.timeout || '60', enableArg: ''
+      timeout: kv.timeout || '60', enableArg: '', comment: comment || []
     };
     var em = s.argument.match(/^enable=\$\{(\w+)\}(?:&(.*))?$/);
     if (em) { s.enableArg = em[1]; s.argument = em[2] || ''; }
     if (type === 'event') {
       if ((kv['event-name'] || '') === 'network-changed') { s.kind = 'network-changed'; model.scripts.push(s); }
-      else model.warnings.push('Script event-name 未支持(' + (kv['event-name'] || '') + '): ' + line);
+      else { dropComments([s], model); model.warnings.push('Script event-name 未支持(' + (kv['event-name'] || '') + '): ' + line); }
     } else if (type === 'http-request' || type === 'http-response' || type === 'cron' ||
         type === 'network-changed' || type === 'generic') model.scripts.push(s);
-    else model.warnings.push('Script 类型未支持(' + type + '): ' + line);
+    else { dropComments([s], model); model.warnings.push('Script 类型未支持(' + type + '): ' + line); }
   }
 
   // ---------- Surge / Shadowrocket 模块解析 ----------
@@ -247,6 +306,7 @@
     var model = emptyModel();
     var parsed = splitSections(text);
     model.meta = parsed.meta;
+    preambleComments(parsed, model);
     var sec = parsed.sections;
     // #!arguments=name:default,name2:default2
     if (parsed.meta.arguments) {
@@ -269,39 +329,62 @@
         }
       }
     }
-    (sec['General'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.general.push(toInternal(l.trim())); });
+    var trG = commentTracker(model);
+    (sec['General'] || []).forEach(function (l) {
+      if (trG.feed(l) || !l.trim()) return;
+      pushTracked(model.general, trG, toInternal(l.trim()));
+    });
+    trG.flush();
+    var trR = commentTracker(model);
     (sec['Rule'] || []).forEach(function (raw) {
-      if (isCommentOrEmpty(raw)) return;
+      if (trR.feed(raw) || !raw.trim()) return;
       var r = parseRuleLine(toInternal(raw.trim()));
-      if (r) model.rules.push(r); else model.warnings.push('Rule 未识别: ' + raw.trim());
+      if (r) { trR.attach(r); model.rules.push(r); }
+      else { trR.flush(); model.warnings.push('Rule 未识别: ' + raw.trim()); }
     });
+    trR.flush();
+    var trU = commentTracker(model);
     (sec['URL Rewrite'] || []).forEach(function (raw) {
-      if (isCommentOrEmpty(raw)) return;
+      if (trU.feed(raw) || !raw.trim()) return;
       var m = raw.trim().match(/^(\S+)\s+(\S+)\s+(302|307|reject(?:-\w+)?)$/i);
-      if (m) model.urlRewrite.push({ pattern: m[1], replacement: toInternal(m[2]), code: m[3].toLowerCase() });
-      else model.warnings.push('URL Rewrite 未识别: ' + raw.trim());
+      if (m) { var u = { pattern: m[1], replacement: toInternal(m[2]), code: m[3].toLowerCase() }; trU.attach(u); model.urlRewrite.push(u); }
+      else { trU.flush(); model.warnings.push('URL Rewrite 未识别: ' + raw.trim()); }
     });
+    trU.flush();
+    var trH = commentTracker(model);
     (sec['Header Rewrite'] || []).forEach(function (raw) {
-      if (isCommentOrEmpty(raw)) return;
+      if (trH.feed(raw) || !raw.trim()) return;
       var m = raw.trim().match(/^http-(request|response)\s+(\S+)\s+(header-(?:replace|add|del))\s+(\S+)(?:\s+(.+))?$/);
-      if (m) model.headerRewrite.push({ kind: m[1], pattern: m[2], action: m[3], header: m[4], value: toInternal(m[5] || '') });
-      else model.warnings.push('Header Rewrite 未识别: ' + raw.trim());
+      if (m) { var h = { kind: m[1], pattern: m[2], action: m[3], header: m[4], value: toInternal(m[5] || '') }; trH.attach(h); model.headerRewrite.push(h); }
+      else { trH.flush(); model.warnings.push('Header Rewrite 未识别: ' + raw.trim()); }
     });
+    trH.flush();
+    var trB = commentTracker(model);
     (sec['Body Rewrite'] || []).forEach(function (raw) {
-      if (isCommentOrEmpty(raw)) return;
+      if (trB.feed(raw) || !raw.trim()) return;
       var line = raw.trim();
       var jq = line.match(/^http-(request|response)-jq\s+(\S+)\s+(.+)$/);
-      if (jq) { model.bodyRewrite.push({ kind: jq[1], pattern: jq[2], jq: toInternal(jq[3]), find: '', replace: '' }); return; }
+      if (jq) { var b1 = { kind: jq[1], pattern: jq[2], jq: toInternal(jq[3]), find: '', replace: '' }; trB.attach(b1); model.bodyRewrite.push(b1); return; }
       var m = line.match(/^http-(request|response)\s+(\S+)\s+(\S+)\s+(.+)$/);
-      if (m) model.bodyRewrite.push({ kind: m[1], pattern: m[2], jq: '', find: m[3], replace: toInternal(m[4]) });
-      else model.warnings.push('Body Rewrite 未识别: ' + line);
+      if (m) { var b2 = { kind: m[1], pattern: m[2], jq: '', find: m[3], replace: toInternal(m[4]) }; trB.attach(b2); model.bodyRewrite.push(b2); }
+      else { trB.flush(); model.warnings.push('Body Rewrite 未识别: ' + line); }
     });
+    trB.flush();
+    var trS = commentTracker(model);
     (sec['Script'] || []).forEach(function (raw) {
-      if (!isCommentOrEmpty(raw)) parseKvScript(raw.trim(), model);
+      if (trS.feed(raw) || !raw.trim()) return;
+      parseKvScript(raw.trim(), model, trS.take());
     });
-    (sec['Host'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.hosts.push(l.trim()); });
+    trS.flush();
+    var trHost = commentTracker(model);
+    (sec['Host'] || []).forEach(function (l) {
+      if (trHost.feed(l) || !l.trim()) return;
+      pushTracked(model.hosts, trHost, l.trim());
+    });
+    trHost.flush();
+    var trM = commentTracker(model);
     (sec['Map Local'] || []).forEach(function (raw) {
-      if (isCommentOrEmpty(raw)) return;
+      if (trM.feed(raw) || !raw.trim()) return;
       var line = raw.trim();
       var mm = line.match(/^(\S+)\s+(.+)$/);
       var kv = {};
@@ -312,7 +395,8 @@
       var dtype = (kv['data-type'] || 'file').toLowerCase();
       if (mm && (dtype === 'text' || dtype === 'base64' || dtype === 'file' || dtype === 'tiny-gif')) {
         if (dtype === 'tiny-gif') {
-          model.urlRewrite.push({ pattern: mm[1], replacement: '-', code: 'reject-img' });
+          var tg = { pattern: mm[1], replacement: '-', code: 'reject-img' };
+          trM.attach(tg); model.urlRewrite.push(tg);
           return;
         }
         var headers = [], isJson = false;
@@ -325,19 +409,26 @@
         });
         var body = toInternal(kv.data || '');
         var status = parseInt(kv['status-code'], 10) || 200;
-        model.jsonOps.push({ kind: 'response', pattern: mm[1],
+        var mlo = { kind: 'response', pattern: mm[1],
           op: dtype === 'file' ? 'mock_file' : 'mock',
           mockType: isJson ? 'json' : 'text', body: body, status: status,
           base64: dtype === 'base64', headers: headers, path: '', value: '', expr: '',
           rawArgs: '"' + (isJson ? 'json' : 'text') + '", ' +
             (dtype === 'base64' || dtype === 'file' ? '"' + body + '"' : '`' + body + '`') +
             ', ' + status + (dtype === 'base64' ? ', true' : ''),
-          enableArg: '' });
+          enableArg: '' };
+        trM.attach(mlo); model.jsonOps.push(mlo);
       } else {
-        model.mapLocal.push(line);
+        pushTracked(model.mapLocal, trM, line);
       }
     });
-    (sec['Panel'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.panel.push(l.trim()); });
+    trM.flush();
+    var trP = commentTracker(model);
+    (sec['Panel'] || []).forEach(function (l) {
+      if (trP.feed(l) || !l.trim()) return;
+      pushTracked(model.panel, trP, l.trim());
+    });
+    trP.flush();
     parseMitmLines(sec['MITM'], model);
     model.sourceFormat = format;
     return model;
@@ -348,24 +439,43 @@
     var model = emptyModel();
     var parsed = splitSections(text);
     model.meta = parsed.meta;
+    preambleComments(parsed, model);
     var sec = parsed.sections;
+    var trA = commentTracker(model);
     (sec['Argument'] || []).forEach(function (raw) {
-      if (isCommentOrEmpty(raw)) return;
+      if (trA.feed(raw) || !raw.trim()) return;
       var m = raw.trim().match(/^([\w]+)\s*=\s*(switch|select|input)\s*,\s*(.*)$/);
-      if (!m) { model.warnings.push('Argument 未识别: ' + raw.trim()); return; }
+      if (!m) { trA.flush(); model.warnings.push('Argument 未识别: ' + raw.trim()); return; }
       var rest = m[3].replace(/,?\s*(tag|desc|type)\s*=.*$/, '');
       var opts = rest.split(',').map(function (s) { return s.trim().replace(/^"|"$/g, ''); }).filter(Boolean);
-      model.args.push({ name: m[1], kind: m[2], default: opts[0] || '', options: m[2] === 'select' ? opts : [] });
+      var arg = { name: m[1], kind: m[2], default: opts[0] || '', options: m[2] === 'select' ? opts : [] };
+      trA.attach(arg); model.args.push(arg);
     });
-    (sec['General'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.general.push(l.trim()); });
+    trA.flush();
+    var trG = commentTracker(model);
+    (sec['General'] || []).forEach(function (l) {
+      if (trG.feed(l) || !l.trim()) return;
+      pushTracked(model.general, trG, l.trim());
+    });
+    trG.flush();
+    var trR = commentTracker(model);
     (sec['Rule'] || []).forEach(function (raw) {
-      if (isCommentOrEmpty(raw)) return;
+      if (trR.feed(raw) || !raw.trim()) return;
       var r = parseRuleLine(raw.trim().replace(/\s*,\s*/g, ','));
-      if (r) model.rules.push(r); else model.warnings.push('Rule 未识别: ' + raw.trim());
+      if (r) { trR.attach(r); model.rules.push(r); }
+      else { trR.flush(); model.warnings.push('Rule 未识别: ' + raw.trim()); }
     });
+    trR.flush();
+    var trW = commentTracker(model);
     (sec['Rewrite'] || []).forEach(function (raw) {
+      if (trW.feed(raw) || !raw.trim()) return;
       var line = raw.trim();
-      if (isCommentOrEmpty(line)) return;
+      var cm = trW.take();
+      function push(arr, item) { item.comment = cm; arr.push(item); }
+      function warn(msg) {
+        if (cm.length) model.orphanComments.push.apply(model.orphanComments, cm);
+        model.warnings.push(msg);
+      }
       var v2 = line.match(/^(response|request)\s+if\s+(.+?)\s+then\s+(.+)$/);
       if (v2) {
         var kind = v2[1], cond = v2[2], action = v2[3].trim();
@@ -373,28 +483,28 @@
         var ue = cond.match(/\$\{url\}\s*==\s*"([^"]+)"/);
         var pattern = um ? um[1] : (ue ? '^' + ue[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$' : null);
         var enableM = cond.match(/\$\{(\w+)\}\s*==\s*true/);
-        if (!pattern) { model.warnings.push('v2 条件无法转换: ' + line); return; }
+        if (!pattern) { warn('v2 条件无法转换: ' + line); return; }
         var enableArg = enableM ? enableM[1] : '';
         // reject 系列: reject / reject(404) / reject(200) / reject_dict(200) / reject_img(200) / reject_array(200)
         var rj = action.match(/^reject(?:_(dict|img|array|drop))?(?:\((\d+)\))?$/i);
         if (rj) {
           var code = rj[1] ? 'reject-' + rj[1].toLowerCase()
             : (rj[2] === '200' ? 'reject-200' : 'reject');
-          model.urlRewrite.push({ pattern: pattern, replacement: '-', code: code });
+          push(model.urlRewrite,{ pattern: pattern, replacement: '-', code: code });
           return;
         }
         // redirect: 旧式 redirect <url> 与 v2 redirect(302, "<url ${urlMatch.N}>")
         var rd = action.match(/^redirect\s+(\S+)$/i);
-        if (rd) { model.urlRewrite.push({ pattern: pattern, replacement: rd[1], code: '302' }); return; }
+        if (rd) { push(model.urlRewrite,{ pattern: pattern, replacement: rd[1], code: '302' }); return; }
         var rd2 = action.match(/^redirect\(\s*(302|307)\s*,\s*(.+)\)$/i);
         if (rd2) {
-          model.urlRewrite.push({ pattern: pattern, replacement: urlMatchToDollar(unquote(rd2[2])), code: rd2[1] });
+          push(model.urlRewrite,{ pattern: pattern, replacement: urlMatchToDollar(unquote(rd2[2])), code: rd2[1] });
           return;
         }
         // url.replace("<模板 ${urlMatch.N}>"): 透明改 URL (非重定向)
         var ur = action.match(/^url\.replace\(\s*(.+)\)$/);
         if (ur) {
-          model.jsonOps.push({ kind: 'request', pattern: pattern, op: 'url_replace', path: '', value: '',
+          push(model.jsonOps,{ kind: 'request', pattern: pattern, op: 'url_replace', path: '', value: '',
             expr: '', template: unquote(ur[1]), rawArgs: ur[1].trim(), enableArg: enableArg });
           return;
         }
@@ -406,7 +516,7 @@
           var headers = [];
           var hre = /response\.header\.(?:set|add)\("([^"]*)"\s*,\s*"([^"]*)"\)/g, hm2;
           while ((hm2 = hre.exec(mockCall.rest || ''))) headers.push({ name: hm2[1], value: hm2[2] });
-          model.jsonOps.push({ kind: 'response', pattern: pattern,
+          push(model.jsonOps,{ kind: 'response', pattern: pattern,
             op: action.indexOf('response.body.mock_file(') === 0 ? 'mock_file' : 'mock',
             mockType: unquote(margs[0] || 'text'), body: unquote(margs[1] || ''),
             status: parseInt(margs[2], 10) || 200, base64: /^true$/i.test(margs[3] || ''),
@@ -416,7 +526,7 @@
         // response.json.jq_file("<url>")
         var jqf = action.match(/^response\.json\.jq_file\(\s*(.+)\)$/);
         if (jqf) {
-          model.jsonOps.push({ kind: kind, pattern: pattern, op: 'jq_file', url: unquote(jqf[1]),
+          push(model.jsonOps,{ kind: kind, pattern: pattern, op: 'jq_file', url: unquote(jqf[1]),
             path: '', value: '', expr: '', rawArgs: jqf[1].trim(), enableArg: enableArg });
           return;
         }
@@ -425,12 +535,12 @@
         if (jr) {
           var jargs = splitArgs(jr[1]);
           if (/^\[/.test(jargs[0] || '')) {
-            model.jsonOps.push({ kind: kind, pattern: pattern, op: 'replace', arrayForm: true,
+            push(model.jsonOps,{ kind: kind, pattern: pattern, op: 'replace', arrayForm: true,
               paths: splitArgs(jargs[0].slice(1, -1)).map(unquote),
               values: splitArgs((jargs[1] || '[]').replace(/^\[|\]$/g, '')),
               path: '', value: '', expr: '', rawArgs: jr[1].trim(), enableArg: enableArg });
           } else {
-            model.jsonOps.push({ kind: kind, pattern: pattern, op: 'replace', arrayForm: false,
+            push(model.jsonOps,{ kind: kind, pattern: pattern, op: 'replace', arrayForm: false,
               paths: [unquote(jargs[0] || '')], values: [jargs.slice(1).join(', ')],
               path: unquote(jargs[0] || ''), value: jargs.slice(1).join(', '), expr: '',
               rawArgs: jr[1].trim(), enableArg: enableArg });
@@ -442,58 +552,66 @@
         if (jd) {
           var darg = jd[1].trim();
           var paths = /^\[/.test(darg) ? splitArgs(darg.slice(1, -1)).map(unquote) : [unquote(darg)];
-          model.jsonOps.push({ kind: kind, pattern: pattern, op: 'delete', arrayForm: /^\[/.test(darg),
+          push(model.jsonOps,{ kind: kind, pattern: pattern, op: 'delete', arrayForm: /^\[/.test(darg),
             paths: paths, path: paths[0] || '', value: '', expr: '', rawArgs: darg, enableArg: enableArg });
           return;
         }
         var jq = action.match(/^response\.json\.jq\(\s*(.+)\)$/);
         if (jq) {
-          model.jsonOps.push({ kind: kind, pattern: pattern, op: 'jq', path: '', value: '',
+          push(model.jsonOps,{ kind: kind, pattern: pattern, op: 'jq', path: '', value: '',
             expr: unquote(jq[1].trim()), rawArgs: jq[1].trim(), enableArg: enableArg });
           return;
         }
         var br = action.match(/^(?:response|request)\.body\.replace\(\s*\/(.+)\/[a-z]*\s*,\s*"((?:\\.|[^"])*)"\s*\)$/);
-        if (br) { model.bodyRewrite.push({ kind: kind, pattern: pattern, jq: '', find: br[1], replace: br[2] }); return; }
+        if (br) { push(model.bodyRewrite,{ kind: kind, pattern: pattern, jq: '', find: br[1], replace: br[2] }); return; }
         // response.header.set/add/delete("k","v")
         var hs = action.match(/^(response|request)\.header\.(set|add|delete|replace)\(\s*"([^"]*)"(?:\s*,\s*"((?:\\.|[^"])*)")?\s*\)$/);
         if (hs) {
-          model.headerRewrite.push({ kind: hs[1], pattern: pattern,
+          push(model.headerRewrite,{ kind: hs[1], pattern: pattern,
             action: hs[2] === 'delete' ? 'header-del' : hs[2] === 'add' ? 'header-add' : 'header-replace',
             header: hs[3], value: hs[4] || '' });
           return;
         }
-        model.warnings.push('v2 动作未支持: ' + action);
+        warn('v2 动作未支持: ' + action);
         return;
       }
       var old = line.match(/^(\S+)\s+(\S+)\s+(302|307|reject(?:-\w+)?)$/i);
-      if (old) { model.urlRewrite.push({ pattern: old[1], replacement: old[2], code: old[3].toLowerCase() }); return; }
+      if (old) { push(model.urlRewrite,{ pattern: old[1], replacement: old[2], code: old[3].toLowerCase() }); return; }
       // 旧式两段: <pattern> reject-dict / reject / REJECT
       var old2 = line.match(/^(\S+)\s+(reject(?:-\w+)?)$/i);
-      if (old2) { model.urlRewrite.push({ pattern: old2[1], replacement: '-', code: old2[2].toLowerCase() }); return; }
+      if (old2) { push(model.urlRewrite,{ pattern: old2[1], replacement: '-', code: old2[2].toLowerCase() }); return; }
       // 旧式 jq: <pattern> response-body-json-jq '<jq>'
       var oldJq = line.match(/^(\S+)\s+(response|request)-body-json-jq\s+'(.+)'$/);
       if (oldJq) {
-        model.jsonOps.push({ kind: oldJq[2], pattern: oldJq[1], op: 'jq', path: '', value: '',
+        push(model.jsonOps,{ kind: oldJq[2], pattern: oldJq[1], op: 'jq', path: '', value: '',
           expr: oldJq[3], rawArgs: '`' + oldJq[3] + '`', enableArg: '' });
         return;
       }
-      model.warnings.push('Rewrite 未识别: ' + line);
+      warn('Rewrite 未识别: ' + line);
     });
+    trW.flush();
     var idx = 0;
+    var trS = commentTracker(model);
     (sec['Script'] || []).forEach(function (raw) {
+      if (trS.feed(raw) || !raw.trim()) return;
       var line = raw.trim();
-      if (isCommentOrEmpty(line)) return;
+      var cm = trS.take();
+      function push(arr, item) { item.comment = cm; arr.push(item); }
+      function warn(msg) {
+        if (cm.length) model.orphanComments.push.apply(model.orphanComments, cm);
+        model.warnings.push(msg);
+      }
       var v2 = line.match(/^(request|response)\s+if\s+(.+?)\s+then\s+script\(([^)]*)\)\s*(?:with\s+(.+))?$/);
       if (v2) {
         var um = v2[2].match(/\$\{url\}\s*~=\s*\/((?:\\.|[^\/])+)\/[a-z]*/);
-        if (!um) { model.warnings.push('Script v2 条件无法转换: ' + line); return; }
+        if (!um) { warn('Script v2 条件无法转换: ' + line); return; }
         var argsPart = v2[3].split(',');
         var withPart = v2[4] || '';
         var tagM = withPart.match(/tag\s*=\s*"?([^",]+)"?/);
         var toM = withPart.match(/timeout\s*=\s*(\d+)/);
         var enableM = v2[2].match(/\$\{(\w+)\}\s*==\s*true/);
         idx++;
-        model.scripts.push({
+        push(model.scripts,{
           name: tagM ? tagM[1].trim() : 'conv' + idx, kind: 'http-' + v2[1], pattern: um[1],
           scriptPath: argsPart[0].trim().replace(/^"|"$/g, ''),
           requiresBody: /requires_body\s*=\s*true/.test(withPart),
@@ -506,7 +624,7 @@
       if (cron) {
         idx++;
         var ctag = (cron[3] || '').match(/tag\s*=\s*"?([^",]+)"?/);
-        model.scripts.push({
+        push(model.scripts,{
           name: ctag ? ctag[1].trim() : 'conv' + idx, kind: 'cron', pattern: '',
           scriptPath: cron[2].split(',')[0].trim().replace(/^"|"$/g, ''),
           requiresBody: false, argument: cron[2].split(',').slice(1).join(',').trim().replace(/^\{|\}$/g, ''),
@@ -518,7 +636,7 @@
       if (evt) {
         idx++;
         var etag = (evt[3] || '').match(/tag\s*=\s*"?([^",]+)"?/);
-        model.scripts.push({
+        push(model.scripts,{
           name: etag ? etag[1].trim() : 'conv' + idx, kind: evt[1], pattern: '',
           scriptPath: evt[2].split(',')[0].trim().replace(/^"|"$/g, ''),
           requiresBody: false, argument: evt[2].split(',').slice(1).join(',').trim().replace(/^\{|\}$/g, ''),
@@ -533,7 +651,7 @@
           var ii = pp.indexOf('='); if (ii > 0) ckv[pp.slice(0, ii).trim()] = pp.slice(ii + 1).trim();
         });
         idx++;
-        model.scripts.push({
+        push(model.scripts,{
           name: ckv.tag || 'conv' + idx, kind: 'cron', pattern: '',
           scriptPath: ckv['script-path'] || '', requiresBody: false,
           argument: ckv.argument || '', cronexp: oldCron[1], timeout: '60', enableArg: ''
@@ -547,16 +665,22 @@
           var i = p.indexOf('='); if (i > 0) kv[p.slice(0, i).trim()] = p.slice(i + 1).trim();
         });
         idx++;
-        model.scripts.push({
+        push(model.scripts,{
           name: kv.tag || 'conv' + idx, kind: 'http-' + oldS[1], pattern: oldS[2],
           scriptPath: kv['script-path'] || '', requiresBody: kv['requires-body'] === 'true',
           argument: kv.argument || '', cronexp: '', timeout: '60', enableArg: ''
         });
         return;
       }
-      model.warnings.push('Script 未识别: ' + line);
+      warn('Script 未识别: ' + line);
     });
-    (sec['Host'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.hosts.push(l.trim()); });
+    trS.flush();
+    var trHost = commentTracker(model);
+    (sec['Host'] || []).forEach(function (l) {
+      if (trHost.feed(l) || !l.trim()) return;
+      pushTracked(model.hosts, trHost, l.trim());
+    });
+    trHost.flush();
     parseMitmLines(sec['Mitm'] || sec['MITM'], model);
     model.sourceFormat = 'loon';
     return model;
@@ -573,6 +697,7 @@
     var sectionRe = /^(?:\/\/\s*)?\[(rewrite_local|rewrite_remote|mitm|filter_local|filter_remote|task_local)\]\s*(?:\/\/.*)?$/i;
     var hasSections = lines.some(function (l) { return sectionRe.test(l.trim()); });
     var section = hasSections ? null : 'rewrite_local';
+    var pending = [], seenItem = false;
     lines.forEach(function (raw) {
       var line = raw.trim();
       if (!line) return;
@@ -590,11 +715,24 @@
       if (hasSections && !section) return;
       if (isCommentOrEmpty(line)) {
         var nm = line.match(/^#\s*(?:name|名称)\s*[:：]\s*(.+)$/i);
-        if (nm && !model.meta.name) model.meta.name = nm[1].trim();
+        if (nm && !model.meta.name) { model.meta.name = nm[1].trim(); return; }
+        var ct = commentText(line);
+        if (ct) {
+          // 首个条目前的注释 (文件头说明) 进 headerComments, 之后挂到下一个条目
+          if (!seenItem) model.headerComments.push(ct); else pending.push(ct);
+        }
         return;
+      }
+      seenItem = true;
+      var cm = pending; pending = [];
+      function push(arr, item) { item.comment = cm; arr.push(item); }
+      function warn(msg) {
+        if (cm.length) model.orphanComments.push.apply(model.orphanComments, cm);
+        model.warnings.push(msg);
       }
       var hm = line.match(/^hostname\s*=\s*(.+)$/i);
       if (hm) {
+        model.mitmComments.push.apply(model.mitmComments, cm);
         hm[1].split(',').forEach(function (h) {
           h = h.trim().replace(/\*\/$/, '').trim();
           if (h && model.mitm.indexOf(h) < 0) model.mitm.push(h);
@@ -609,7 +747,7 @@
           'host-wildcard': 'DOMAIN-WILDCARD', 'ip-cidr': 'IP-CIDR', 'ip6-cidr': 'IP-CIDR6',
           'geoip': 'GEOIP', 'ip-asn': 'IP-ASN', 'user-agent': 'USER-AGENT', 'final': 'FINAL' };
         var t = tmap[fm[1].toLowerCase()];
-        model.rules.push({ type: t, value: t === 'FINAL' ? '' : (parts[0] || ''),
+        push(model.rules,{ type: t, value: t === 'FINAL' ? '' : (parts[0] || ''),
           policy: (t === 'FINAL' ? parts[0] : parts[1]) || '', extra: [] });
         return;
       }
@@ -620,7 +758,7 @@
         idx++;
         var ttag = (tk[3] || '').match(/tag\s*=\s*([^,]+)/);
         var tpath = tk[2].split('#');
-        model.scripts.push({
+        push(model.scripts,{
           name: ttag ? ttag[1].trim() : 'qx' + idx,
           kind: tk[1] === 'event-network' ? 'network-changed'
             : tk[1] === 'event-interaction' ? 'generic' : 'cron',
@@ -631,18 +769,18 @@
         return;
       }
       var m = line.match(/^(\S+)\s+url\s+(.+)$/);
-      if (!m) { model.warnings.push('QX 行未识别: ' + line); return; }
+      if (!m) { warn('QX 行未识别: ' + line); return; }
       var pattern = m[1], rest = m[2].trim();
       var rj = rest.match(/^reject(-200|-img|-dict|-array)?$/);
-      if (rj) { model.urlRewrite.push({ pattern: pattern, replacement: '-', code: 'reject' + (rj[1] || '') }); return; }
+      if (rj) { push(model.urlRewrite,{ pattern: pattern, replacement: '-', code: 'reject' + (rj[1] || '') }); return; }
       var rd = rest.match(/^(302|307)\s+(\S+)$/);
-      if (rd) { model.urlRewrite.push({ pattern: pattern, replacement: rd[2], code: rd[1] }); return; }
+      if (rd) { push(model.urlRewrite,{ pattern: pattern, replacement: rd[2], code: rd[1] }); return; }
       var hb = rest.match(/^(request|response)-body\s+(\S+)\s+(?:request|response)-body\s+(.+)$/);
-      if (hb) { model.bodyRewrite.push({ kind: hb[1], pattern: pattern, jq: '', find: hb[2], replace: hb[3] }); return; }
+      if (hb) { push(model.bodyRewrite,{ kind: hb[1], pattern: pattern, jq: '', find: hb[2], replace: hb[3] }); return; }
       var hh = rest.match(/^(request|response)-header\s+(\S+)\s+(?:request|response)-header\s+(.+)$/);
       if (hh) {
         var hp = hh[2].split(':');
-        model.headerRewrite.push({ kind: hh[1], pattern: pattern, action: 'header-replace',
+        push(model.headerRewrite,{ kind: hh[1], pattern: pattern, action: 'header-replace',
           header: hp[0], value: hh[3] });
         return;
       }
@@ -650,7 +788,7 @@
       if (sc) {
         idx++;
         var sp = sc[2].split('#');
-        model.scripts.push({
+        push(model.scripts,{
           name: 'qx' + idx,
           kind: sc[1].indexOf('response') === 0 ? 'http-response' : 'http-request',
           pattern: pattern, scriptPath: sp[0], requiresBody: /body/.test(sc[1]),
@@ -659,8 +797,9 @@
         });
         return;
       }
-      model.warnings.push('QX 动作未支持: ' + rest);
+      warn('QX 动作未支持: ' + rest);
     });
+    if (pending.length) model.orphanComments.push.apply(model.orphanComments, pending);
     model.sourceFormat = 'qx';
     return model;
   }
@@ -697,32 +836,33 @@
         .map(function (a) { return a.name + ':\\n可选 ' + a.options.join(', '); });
       if (descLines.length) out.push('#!arguments-desc=' + descLines.join('\\n'));
     }
+    out.push.apply(out, model.headerComments);
     out.push('');
     function sub(s) { return fromInternal(s, target, defaults, warnings); }
     if (model.general.length) {
       out.push('[General]');
-      model.general.forEach(function (l) { out.push(sub(l)); });
+      model.general.forEach(function (l) { out.push(commentText(l) ? l : sub(l)); });
       out.push('');
     }
     if (model.rules.length) {
       out.push('[Rule]');
       model.rules.forEach(function (r) {
         var policy = r.policy === 'PROXY' ? '{{{proxy_policy}}}' : sub(r.policy);
-        out.push(ruleLineWithPolicy(r, policy));
+        pushCommented(out, r, ruleLineWithPolicy(r, policy));
       });
       out.push('');
     }
     if (model.urlRewrite.length) {
       out.push('[URL Rewrite]');
       model.urlRewrite.forEach(function (u) {
-        out.push(u.pattern + ' ' + sub(u.replacement) + ' ' + u.code);
+        pushCommented(out, u, u.pattern + ' ' + sub(u.replacement) + ' ' + u.code);
       });
       out.push('');
     }
     if (model.headerRewrite.length) {
       out.push('[Header Rewrite]');
       model.headerRewrite.forEach(function (h) {
-        out.push('http-' + h.kind + ' ' + h.pattern + ' ' + h.action + ' ' + h.header +
+        pushCommented(out, h, 'http-' + h.kind + ' ' + h.pattern + ' ' + h.action + ' ' + h.header +
           (h.value ? ' ' + sub(h.value) : ''));
       });
       out.push('');
@@ -730,15 +870,15 @@
     // jsonOps / bodyRewrite
     var bodyLines = [], scripts = model.scripts.slice(), sIdx = 0;
     model.bodyRewrite.forEach(function (b) {
-      if (b.jq) bodyLines.push('http-' + b.kind + '-jq ' + b.pattern + ' ' + sub(b.jq));
-      else bodyLines.push('http-' + b.kind + ' ' + b.pattern + ' ' + b.find + ' ' + sub(b.replace));
+      if (b.jq) pushCommented(bodyLines, b, 'http-' + b.kind + '-jq ' + b.pattern + ' ' + sub(b.jq));
+      else pushCommented(bodyLines, b, 'http-' + b.kind + ' ' + b.pattern + ' ' + b.find + ' ' + sub(b.replace));
     });
     var mapLocalLines = [];
     function helperScript(op, helperOp, expr, requiresBody) {
       sIdx++;
       scripts.push({ name: 'conv-json' + sIdx, kind: 'http-' + op.kind, pattern: op.pattern,
         scriptPath: JSON_HELPER, requiresBody: requiresBody !== false, timeout: '60',
-        enableArg: op.enableArg || '',
+        enableArg: op.enableArg || '', comment: op.comment || [],
         argument: JSON.stringify(helperOp === 'url_replace' ? { op: helperOp, expr: expr, pattern: op.pattern } : { op: helperOp, expr: expr }), cronexp: '' });
     }
     model.jsonOps.forEach(function (op) {
@@ -749,7 +889,7 @@
           if (op.mockType === 'json') hdrs.push('Content-Type:application/json');
           (op.headers || []).forEach(function (h) { hdrs.push(h.name + ':' + h.value); });
           var esc = function (s) { return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"'); };
-          mapLocalLines.push(op.pattern +
+          pushCommented(mapLocalLines, op, op.pattern +
             ' data-type=' + (op.op === 'mock_file' ? 'file' : op.base64 ? 'base64' : 'text') +
             ' data="' + esc(op.body) + '" status-code=' + (op.status || 200) +
             (hdrs.length ? ' header="' + esc(hdrs.join('|')) + '"' : ''));
@@ -768,7 +908,7 @@
         : op.op === 'delete' ? 'del(' + paths.map(pathToJq).join(', ') + ')'
         : op.expr;
       if (!op.enableArg) {
-        bodyLines.push('http-' + op.kind + '-jq ' + op.pattern + ' ' + sub(expr));
+        pushCommented(bodyLines, op, 'http-' + op.kind + '-jq ' + op.pattern + ' ' + sub(expr));
       } else if (op.op === 'replace' || op.op === 'delete') {
         helperScript(op, 'json_' + op.op, '(' + (op.rawArgs || '') + ')');
       } else {
@@ -783,12 +923,15 @@
         out.push.apply(out, mapLocalLines);
         out.push('');
       } else if (model.mapLocal.length) {
+        model.mapLocal.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+        mapLocalLines.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
         warnings.push('Map Local 在 ' + label + ' 无对应写法, 已省略 ' + model.mapLocal.length + ' 条');
       }
     }
     if (scripts.length) {
       out.push('[Script]');
       scripts.forEach(function (s) {
+        if (s.comment) out.push.apply(out, s.comment);
         var argument = s.argument || '';
         if (s.enableArg && argument[0] === '{') {
           // 配套脚本读 JSON argument: 开关以字符串注入, 模板替换后为 "true"/"false"
@@ -813,14 +956,21 @@
     }
     if (model.panel.length) {
       if (target === 'surge') { out.push('[Panel]'); out.push.apply(out, model.panel); out.push(''); }
-      else warnings.push('Panel 仅 Surge 支持, 已省略');
+      else {
+        model.panel.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+        warnings.push('Panel 仅 Surge 支持, 已省略');
+      }
     }
     if (model.hosts.length) { out.push('[Host]'); out.push.apply(out, model.hosts); out.push(''); }
     if (model.mitm.length) {
       out.push('[MITM]');
+      out.push.apply(out, model.mitmComments);
       out.push('hostname = %APPEND% ' + model.mitm.join(', '));
       out.push('');
+    } else if (model.mitmComments.length) {
+      model.orphanComments.push.apply(model.orphanComments, model.mitmComments);
     }
+    out.push.apply(out, model.orphanComments);
     return finish(out, warnings);
   }
 
@@ -833,10 +983,12 @@
     if (model.meta.author) out.push('#!author=' + model.meta.author);
     if (model.meta.icon) out.push('#!icon=' + model.meta.icon);
     if (model.meta.category) out.push('#!category=' + model.meta.category);
+    out.push.apply(out, model.headerComments);
     out.push('');
     if (model.args.length) {
       out.push('[Argument]');
       model.args.forEach(function (a) {
+        if (a.comment) out.push.apply(out, a.comment);
         if (a.kind === 'switch') out.push(a.name + ' = switch,' + (a.default || 'true') + ',tag=' + a.name);
         else if (a.kind === 'select' && a.options.length) out.push(a.name + ' = select,' + a.options.join(',') + ',tag=' + a.name);
         else out.push(a.name + ' = input,"' + (a.default || '') + '",tag=' + a.name);
@@ -845,7 +997,16 @@
     }
     if (model.general.length) {
       var genLines = model.general.filter(function (l) { return !/^force-http-engine-hosts/.test(l); });
-      if (genLines.length !== model.general.length) warnings.push('force-http-engine-hosts 为 Surge/SR 专用, Loon 已省略');
+      if (genLines.length !== model.general.length) {
+        // 被省略行前的注释转 orphan, 不跟着丢
+        model.general.forEach(function (l, i) {
+          if (/^force-http-engine-hosts/.test(l) && i > 0 && commentText(model.general[i - 1])) {
+            model.orphanComments.push(model.general[i - 1]);
+            genLines = genLines.filter(function (x) { return x !== model.general[i - 1]; });
+          }
+        });
+        warnings.push('force-http-engine-hosts 为 Surge/SR 专用, Loon 已省略');
+      }
       if (genLines.length) { out.push('[General]'); out.push.apply(out, genLines); out.push(''); }
     }
     if (model.rules.length) {
@@ -856,7 +1017,7 @@
         if (policy === '${proxy_policy}') policy = 'PROXY';
         var lp = loonPolicy(policy);
         if (!lp) { lp = 'PROXY'; coerced++; }
-        out.push(ruleLineWithPolicy(r, lp));
+        pushCommented(out, r, ruleLineWithPolicy(r, lp));
       });
       if (coerced) warnings.push('Loon 插件规则策略只能 DIRECT/REJECT/PROXY, ' + coerced + ' 条已改为 PROXY');
       out.push('');
@@ -864,10 +1025,10 @@
     var rewrite = [];
     model.urlRewrite.forEach(function (u) {
       if ((u.code === '302' || u.code === '307') && /\$\d/.test(u.replacement)) {
-        rewrite.push('request if ${url} ~= /' + u.pattern + '/ then redirect(' + u.code +
+        pushCommented(rewrite, u, 'request if ${url} ~= /' + u.pattern + '/ then redirect(' + u.code +
           ', "' + dollarToUrlMatch(u.replacement) + '")');
       } else {
-        rewrite.push(u.pattern + ' ' + u.replacement + ' ' + u.code);
+        pushCommented(rewrite, u, u.pattern + ' ' + u.replacement + ' ' + u.code);
       }
     });
     model.jsonOps.forEach(function (op) {
@@ -887,19 +1048,19 @@
       } else {
         action = op.kind + '.json.jq(`' + op.expr + '`)';
       }
-      rewrite.push(op.kind + ' if ' + cond + ' then ' + action);
+      pushCommented(rewrite, op, op.kind + ' if ' + cond + ' then ' + action);
     });
     model.bodyRewrite.forEach(function (b) {
       if (b.jq) {
-        rewrite.push(b.kind + ' if ${url} ~= /' + b.pattern + '/ then ' + b.kind + '.json.jq(`' + b.jq + '`)');
+        pushCommented(rewrite, b, b.kind + ' if ${url} ~= /' + b.pattern + '/ then ' + b.kind + '.json.jq(`' + b.jq + '`)');
       } else {
-        rewrite.push(b.kind + ' if ${url} ~= /' + b.pattern + '/ then ' + b.kind + '.body.replace(/' +
+        pushCommented(rewrite, b, b.kind + ' if ${url} ~= /' + b.pattern + '/ then ' + b.kind + '.body.replace(/' +
           b.find + '/, "' + String(b.replace).replace(/"/g, '\\"') + '")');
       }
     });
     model.headerRewrite.forEach(function (h) {
       var fn = h.action === 'header-del' ? 'delete' : h.action === 'header-add' ? 'add' : 'set';
-      rewrite.push(h.kind + ' if ${url} ~= /' + h.pattern + '/ then ' + h.kind +
+      pushCommented(rewrite, h, h.kind + ' if ${url} ~= /' + h.pattern + '/ then ' + h.kind +
         '.header.' + fn + '("' + h.header + '"' +
         (fn === 'delete' ? '' : ', "' + String(h.value).replace(/"/g, '\\"') + '"') + ')');
     });
@@ -907,6 +1068,7 @@
     if (model.scripts.length) {
       out.push('[Script]');
       model.scripts.forEach(function (s) {
+        if (s.comment) out.push.apply(out, s.comment);
         if (s.kind === 'cron') {
           out.push('cron "' + s.cronexp + '" then script("' + s.scriptPath + '"' +
             (s.argument ? ',{' + s.argument + '}' : '') + ') with tag=' + s.name);
@@ -927,13 +1089,23 @@
       out.push('');
     }
     if (model.hosts.length) { out.push('[Host]'); out.push.apply(out, model.hosts); out.push(''); }
-    if (model.mapLocal.length) warnings.push('Map Local 在 Loon 无对应写法, 已省略 ' + model.mapLocal.length + ' 条');
-    if (model.panel.length) warnings.push('Panel 仅 Surge 支持, 已省略');
+    if (model.mapLocal.length) {
+      model.mapLocal.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+      warnings.push('Map Local 在 Loon 无对应写法, 已省略 ' + model.mapLocal.length + ' 条');
+    }
+    if (model.panel.length) {
+      model.panel.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+      warnings.push('Panel 仅 Surge 支持, 已省略');
+    }
     if (model.mitm.length) {
       out.push('[Mitm]');
+      out.push.apply(out, model.mitmComments);
       out.push('hostname = ' + model.mitm.join(', '));
       out.push('');
+    } else if (model.mitmComments.length) {
+      model.orphanComments.push.apply(model.orphanComments, model.mitmComments);
     }
+    out.push.apply(out, model.orphanComments);
     return finish(out, warnings);
   }
 
@@ -975,10 +1147,18 @@
     if (model.meta.category) out.push('# 分类: ' + model.meta.category);
     if (model.meta.desc) out.push('# ' + model.meta.desc);
     out.push('# 由 Converter 本地转译');
-    if (model.mitm.length) out.push('hostname = ' + model.mitm.join(', '));
+    out.push.apply(out, model.headerComments);
+    if (model.mitm.length) {
+      out.push.apply(out, model.mitmComments);
+      out.push('hostname = ' + model.mitm.join(', '));
+    } else if (model.mitmComments.length) {
+      model.orphanComments.push.apply(model.orphanComments, model.mitmComments);
+    }
     out.push('');
+    dropComments(model.args, model);
     model.general.forEach(function (l) {
       if (/^force-http-engine-hosts/.test(l)) warnings.push('force-http-engine-hosts 为 Surge/SR 专用, QX 已省略');
+      else if (commentText(l)) model.orphanComments.push(l);
     });
     if (model.rules.length) {
       out.push('[filter_local]');
@@ -989,29 +1169,31 @@
         var policy = r.policy === 'PROXY' || r.policy === '${proxy_policy}' ? 'proxy'
           : /^REJECT/i.test(r.policy) ? 'reject' : sub(r.policy).toLowerCase();
         if (qm[r.type]) {
-          out.push(qm[r.type] + (r.value ? ', ' + r.value : '') + ', ' + policy +
+          pushCommented(out, r, qm[r.type] + (r.value ? ', ' + r.value : '') + ', ' + policy +
             (r.extra.indexOf('no-resolve') >= 0 ? ', no-resolve' : ''));
         } else if ((r.type === 'URL-REGEX' || r.type === 'DOMAIN-REGEX') && policy === 'reject') {
           // QX 无 URL-REGEX filter, REJECT 类转 rewrite reject (需 MITM 命中该域名)
-          extraRewrite.push(r.value.replace(/\\\//g, '/') + ' url reject');
+          pushCommented(extraRewrite, r, r.value.replace(/\\\//g, '/') + ' url reject');
         } else if (r.type === 'AND') {
           var pat = andToQxRewrite(r);
-          if (pat) extraRewrite.push(pat + ' url reject');
-          else warnings.push('QX filter 不支持复合规则 AND: ' + r.raw);
+          if (pat) pushCommented(extraRewrite, r, pat + ' url reject');
+          else { dropComments([r], model); warnings.push('QX filter 不支持复合规则 AND: ' + r.raw); }
         } else if (r.type === 'OR') {
           // OR 各分支为单域名条件且 REJECT 时拆成多条 rewrite
           var branches = [], bm, bre = /\((DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD),([^)]+)\)/g;
           while ((bm = bre.exec(r.value))) branches.push({ type: bm[1], value: bm[2].trim() });
           var brest = r.value.replace(bre, '').replace(/[(),\s]/g, '');
           if (policy === 'reject' && branches.length && !brest) {
+            if (r.comment) extraRewrite.push.apply(extraRewrite, r.comment);
             branches.forEach(function (b) {
               var host = b.type === 'DOMAIN' ? escRe(b.value)
                 : b.type === 'DOMAIN-SUFFIX' ? '[^/]*\\.' + escRe(b.value)
                 : '[^/]*' + escRe(b.value) + '[^/]*';
               extraRewrite.push('^https?:\\/\\/' + host + '(?::\\d+)?\\/ url reject');
             });
-          } else warnings.push('QX filter 不支持复合规则 OR: ' + r.raw);
+          } else { dropComments([r], model); warnings.push('QX filter 不支持复合规则 OR: ' + r.raw); }
         } else {
+          dropComments([r], model);
           warnings.push('QX filter 不支持规则类型 ' + r.type + ': ' + (r.raw || r.value));
         }
       });
@@ -1019,32 +1201,32 @@
     }
     var rewriteLines = extraRewrite.slice();
     model.urlRewrite.forEach(function (u) {
-      if (/^reject/.test(u.code)) rewriteLines.push(u.pattern + ' url ' + u.code);
-      else rewriteLines.push(u.pattern + ' url ' + u.code + ' ' + sub(u.replacement));
+      if (/^reject/.test(u.code)) pushCommented(rewriteLines, u, u.pattern + ' url ' + u.code);
+      else pushCommented(rewriteLines, u, u.pattern + ' url ' + u.code + ' ' + sub(u.replacement));
     });
     // JSON 操作 / jq / mock / url_replace -> 配套脚本 (参数走 URL #hash)
     var gatedWarned = false;
-    function helperLine(pattern, action, cfg, enableArg) {
+    function helperLine(pattern, action, cfg, enableArg, item) {
       if (enableArg && !gatedWarned) {
         gatedWarned = true;
         warnings.push('QX 无开关参数, 带开关的操作/脚本将常开');
       }
-      rewriteLines.push(pattern + ' url ' + action + ' ' + QX_HELPER +
+      pushCommented(rewriteLines, item, pattern + ' url ' + action + ' ' + QX_HELPER +
         '#' + encodeURIComponent(JSON.stringify(cfg)));
     }
     model.bodyRewrite.forEach(function (b) {
       if (b.jq) {
-        helperLine(b.pattern, 'script-' + b.kind + '-body', { op: 'jq', expr: '(`' + b.jq + '`)' }, '');
+        helperLine(b.pattern, 'script-' + b.kind + '-body', { op: 'jq', expr: '(`' + b.jq + '`)' }, '', b);
         return;
       }
-      rewriteLines.push(b.pattern + ' url ' + b.kind + '-body ' + b.find + ' ' + b.kind + '-body ' + sub(b.replace));
+      pushCommented(rewriteLines, b, b.pattern + ' url ' + b.kind + '-body ' + b.find + ' ' + b.kind + '-body ' + sub(b.replace));
     });
     model.headerRewrite.forEach(function (h) {
       if (h.action === 'header-replace') {
-        rewriteLines.push(h.pattern + ' url ' + h.kind + '-header ' + h.header + ' ' + h.kind + '-header ' + sub(h.value));
+        pushCommented(rewriteLines, h, h.pattern + ' url ' + h.kind + '-header ' + h.header + ' ' + h.kind + '-header ' + sub(h.value));
       } else {
         helperLine(h.pattern, 'script-' + h.kind + '-header',
-          { op: h.action === 'header-del' ? 'header_del' : 'header_add', kind: h.kind, header: h.header, value: sub(h.value) }, '');
+          { op: h.action === 'header-del' ? 'header_del' : 'header_add', kind: h.kind, header: h.header, value: sub(h.value) }, '', h);
       }
     });
     model.jsonOps.forEach(function (op) {
@@ -1065,13 +1247,13 @@
         action = 'script-' + op.kind + '-body';
         cfg = { op: 'jq', expr: '(`' + op.expr + '`)' };
       }
-      helperLine(op.pattern, action, cfg, op.enableArg);
+      helperLine(op.pattern, action, cfg, op.enableArg, op);
     });
     model.scripts.forEach(function (sc) {
       if (sc.kind === 'cron' || sc.kind === 'network-changed' || sc.kind === 'generic') {
         var head = sc.kind === 'cron' ? sc.cronexp
           : sc.kind === 'network-changed' ? 'event-network' : 'event-interaction';
-        taskLines.push(head + ' ' + sc.scriptPath + (sc.argument ? '#' + sub(sc.argument) : '') +
+        pushCommented(taskLines, sc, head + ' ' + sc.scriptPath + (sc.argument ? '#' + sub(sc.argument) : '') +
           ', tag=' + sc.name);
         return;
       }
@@ -1082,7 +1264,7 @@
         gatedWarned = true;
         warnings.push('QX 无开关参数, 带开关的操作/脚本将常开');
       }
-      rewriteLines.push(sc.pattern + ' url ' + action + ' ' + sc.scriptPath + arg);
+      pushCommented(rewriteLines, sc, sc.pattern + ' url ' + action + ' ' + sc.scriptPath + arg);
     });
     if (rewriteLines.length) {
       out.push('[rewrite_local]');
@@ -1094,9 +1276,19 @@
       out.push.apply(out, taskLines);
       out.push('');
     }
-    if (model.hosts.length) warnings.push('Host 映射在 QX 重写文件无对应写法, 已省略 ' + model.hosts.length + ' 条');
-    if (model.mapLocal.length) warnings.push('Map Local 在 QX 无对应写法, 已省略 ' + model.mapLocal.length + ' 条');
-    if (model.panel.length) warnings.push('Panel 仅 Surge 支持, 已省略');
+    if (model.hosts.length) {
+      model.hosts.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+      warnings.push('Host 映射在 QX 重写文件无对应写法, 已省略 ' + model.hosts.length + ' 条');
+    }
+    if (model.mapLocal.length) {
+      model.mapLocal.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+      warnings.push('Map Local 在 QX 无对应写法, 已省略 ' + model.mapLocal.length + ' 条');
+    }
+    if (model.panel.length) {
+      model.panel.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+      warnings.push('Panel 仅 Surge 支持, 已省略');
+    }
+    out.push.apply(out, model.orphanComments);
     return finish(out, warnings);
   }
 
@@ -1133,10 +1325,17 @@
 
   // ---------- 规则集互转 ----------
   function parseRuleSet(text) {
-    var rules = [], warnings = [];
+    var rules = [], warnings = [], orphanComments = [], pending = [];
     String(text).split(/\r?\n/).forEach(function (raw) {
       var line = raw.trim();
-      if (isCommentOrEmpty(line) || line === 'payload:') return;
+      if (isCommentOrEmpty(line)) {
+        var ct = commentText(line);
+        if (ct) pending.push(ct);
+        return;
+      }
+      if (line === 'payload:') return;
+      var cm = pending; pending = [];
+      function push(item) { item.comment = cm; rules.push(item); }
       line = line.replace(/^-\s*/, '').replace(/^["']|["']$/g, '');
       var parts = line.split(',').map(function (s) { return s.trim(); });
       var t = (parts[0] || '').toUpperCase();
@@ -1154,53 +1353,62 @@
       };
       if (t === 'AND' || t === 'OR' || t === 'NOT' || t === 'URL-REGEX' || t === 'DOMAIN-REGEX') {
         var rr = parseRuleLine(line);
-        rules.push({ type: t, value: rr.value, extra: rr.extra, raw: rr.raw, policy: rr.policy });
+        push({ type: t, value: rr.value, extra: rr.extra, raw: rr.raw, policy: rr.policy });
       } else if (map[t]) {
         var extra = parts.slice(2).filter(function (x) { return x === 'no-resolve'; });
-        rules.push({ type: map[t], value: map[t] === 'FINAL' ? '' : (parts[1] || ''), extra: extra });
+        push({ type: map[t], value: map[t] === 'FINAL' ? '' : (parts[1] || ''), extra: extra });
       } else if (/^\+\.[a-z0-9.-]+\.[a-z]{2,}$/i.test(line)) { // Clash +.example.com
-        rules.push({ type: 'DOMAIN-SUFFIX', value: line.slice(2), extra: [] });
+        push({ type: 'DOMAIN-SUFFIX', value: line.slice(2), extra: [] });
       } else if (/^[a-z0-9.*-]+\.[a-z]{2,}$/i.test(line) && line.indexOf('*') >= 0) {
-        rules.push({ type: 'DOMAIN-WILDCARD', value: line, extra: [] });
+        push({ type: 'DOMAIN-WILDCARD', value: line, extra: [] });
       } else if (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(line)) {
-        rules.push({ type: 'DOMAIN-SUFFIX', value: line.replace(/^\./, ''), extra: [] });
+        push({ type: 'DOMAIN-SUFFIX', value: line.replace(/^\./, ''), extra: [] });
       } else {
+        if (cm.length) orphanComments.push.apply(orphanComments, cm);
         warnings.push('规则未识别: ' + line);
       }
     });
-    return { rules: rules, warnings: warnings };
+    if (pending.length) orphanComments.push.apply(orphanComments, pending);
+    return { rules: rules, warnings: warnings, orphanComments: orphanComments };
   }
 
-  function emitRuleSet(rules, target, policy, warnings) {
+  function emitRuleSet(rules, target, policy, warnings, orphanComments) {
     policy = policy || 'PROXY';
-    var lines = [];
+    var lines = [], orphans = (orphanComments || []).slice();
     rules.forEach(function (r) {
       if (target === 'qx') {
         var qm = { 'DOMAIN': 'host', 'DOMAIN-SUFFIX': 'host-suffix', 'DOMAIN-KEYWORD': 'host-keyword',
           'DOMAIN-WILDCARD': 'host-wildcard', 'IP-CIDR': 'ip-cidr', 'IP-CIDR6': 'ip6-cidr',
           'GEOIP': 'geoip', 'IP-ASN': 'ip-asn', 'USER-AGENT': 'user-agent', 'FINAL': 'final' };
         if (qm[r.type]) {
-          lines.push(qm[r.type] + (r.value ? ', ' + r.value : '') + ', ' + policy.toLowerCase() +
+          pushCommented(lines, r, qm[r.type] + (r.value ? ', ' + r.value : '') + ', ' + policy.toLowerCase() +
             (r.extra.indexOf('no-resolve') >= 0 ? ', no-resolve' : ''));
-        } else if (warnings) warnings.push('QX filter 不支持规则类型 ' + r.type + ': ' + (r.raw || r.value));
+        } else {
+          if (r.comment) orphans.push.apply(orphans, r.comment);
+          if (warnings) warnings.push('QX filter 不支持规则类型 ' + r.type + ': ' + (r.raw || r.value));
+        }
       } else if (target === 'clash') {
-        if (r.raw) { lines.push('  - ' + r.raw); return; }
-        lines.push('  - ' + (r.type === 'FINAL' ? 'MATCH' : r.type) + (r.value ? ',' + r.value : '') + ',' + policy +
+        if (r.raw) { pushCommented(lines, r, '  - ' + r.raw); return; }
+        pushCommented(lines, r, '  - ' + (r.type === 'FINAL' ? 'MATCH' : r.type) + (r.value ? ',' + r.value : '') + ',' + policy +
           (r.extra.length ? ',' + r.extra.join(',') : ''));
       } else { // surge / loon / shadowrocket 集内格式相同, 不带策略
-        if (r.type === 'FINAL') return;
-        if (r.raw) { lines.push(r.raw.slice(0, r.raw.lastIndexOf(','))); return; }
-        lines.push(r.type + ',' + r.value + (r.extra.length ? ',' + r.extra.join(',') : ''));
+        if (r.type === 'FINAL') {
+          if (r.comment) orphans.push.apply(orphans, r.comment);
+          return;
+        }
+        if (r.raw) { pushCommented(lines, r, r.raw.slice(0, r.raw.lastIndexOf(','))); return; }
+        pushCommented(lines, r, r.type + ',' + r.value + (r.extra.length ? ',' + r.extra.join(',') : ''));
       }
     });
     if (target === 'clash') lines.unshift('payload:');
+    if (orphans.length) lines.push.apply(lines, orphans);
     return lines.join('\n') + '\n';
   }
 
   function convertRuleSet(text, target, policy) {
     var p = parseRuleSet(text);
     var warnings = p.warnings.slice();
-    return { text: emitRuleSet(p.rules, target || 'surge', policy, warnings), warnings: warnings, count: p.rules.length };
+    return { text: emitRuleSet(p.rules, target || 'surge', policy, warnings, p.orphanComments), warnings: warnings, count: p.rules.length };
   }
 
   // ---------- 入口分发 ----------
