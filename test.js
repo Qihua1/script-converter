@@ -69,6 +69,15 @@ ok(c.detectFormat(LOON) === 'loon', 'detect loon');
 ok(c.detectFormat(QX) === 'qx', 'detect qx');
 ok(c.detectFormat(SURGE) === 'surge', 'detect surge');
 ok(c.detectFormat(SR, 'x.module') === 'shadowrocket', 'detect shadowrocket by ext');
+// 回归: 输出文件名是 .sgmodule 时不能把 Loon 源误认成 Surge (2026-12-29 240 警告)
+let rOut = c.convert(LOON, { type: 'module', target: 'surge', src: 'https://example.com/blockAds.plugin', filename: 'blockAds.sgmodule' });
+ok(rOut.sourceFormat === 'loon', 'src .plugin wins over output .sgmodule filename');
+ok(!rOut.text.includes('Script 类型未支持'), 'no bogus script warnings from misdetect');
+// 回归: 源链接带查询串时扩展名仍可识别
+let rQ = c.convert(LOON, { type: 'module', target: 'surge', src: 'https://example.com/blockAds.plugin?v=2', filename: 'blockAds.sgmodule' });
+ok(rQ.sourceFormat === 'loon', 'src .plugin with query string still loon');
+// 版本号显示在页面页脚, 用来判断手机上脚本是否已刷新
+has(c.INDEX_HTML, 'Converter 版本 ' + c.VERSION, 'index shows converter version');
 
 // Loon -> Surge
 let r = c.convert(LOON, { type: 'module', target: 'surge' });
@@ -120,6 +129,35 @@ has(r.text, 'response if ${url} ~= /', 'qx->loon script v2');
 has(r.text, '[Mitm]', 'qx->loon mitm');
 r = c.convert(QX, { type: 'module', target: 'shadowrocket' });
 has(r.text, '[Script]', 'qx->sr script');
+
+// QX 脚本: rewrite/mitm 写在文件头 /* */ 注释里, 后面是 JS 本体, 段外不警告
+const QX_SCRIPT = `/*
+脚本功能：示例
+*******************************
+[rewrite_local]
+^https://api\\.example\\.com/x url script-response-body https://example.com/x.js
+^https://ad\\.example\\.com/ url reject
+[mitm]
+hostname = api.example.com, *.example.com
+*
+*/
+const $ = new Env('示例');
+^https://fake\\.example\\.com/ url reject
+hostname = fake.example.com
+console.log('body');
+`;
+for (const t of ['surge', 'loon']) {
+  r = c.convert(QX_SCRIPT, { type: 'module', target: t, src: 'https://example.com/x.js' });
+  ok(r.warnings.length === 0, 'qx script header -> ' + t + ' zero warnings');
+  has(r.text, 'https://example.com/x.js', 'qx script header -> ' + t + ' script kept');
+  has(r.text, '*.example.com', 'qx script header -> ' + t + ' mitm kept');
+  ok(!r.text.includes('fake.example.com'), 'qx script header -> ' + t + ' JS body ignored');
+}
+// 无段标记纯 rewrite 仍逐行解析, 未识别行照常警告; 段内未识别行也警告
+r = c.convert('^https://ad\\.example\\.com/ url reject\ngarbage line here\n', { type: 'module', target: 'surge', source: 'qx' });
+ok(r.warnings.length === 1, 'qx pure rewrite garbage still warns');
+r = c.convert('[rewrite_local]\ngarbage line here\n', { type: 'module', target: 'surge', source: 'qx' });
+ok(r.warnings.length === 1, 'qx in-section garbage still warns');
 
 // Shadowrocket -> Surge / Loon / QX
 r = c.convert(SR, { type: 'module', target: 'surge', source: 'shadowrocket' });

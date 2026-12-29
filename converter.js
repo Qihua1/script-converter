@@ -10,6 +10,7 @@
 (function () {
   'use strict';
 
+  var VERSION = '2026-12-29.1';
   var JSON_HELPER = 'https://raw.githubusercontent.com/Qihua1/reka-rules/main/modules/blockAds-json.js';
   var QX_HELPER = 'https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js';
 
@@ -565,19 +566,38 @@
   function parseQx(text) {
     var model = emptyModel();
     var idx = 0;
-    String(text).split(/\r?\n/).forEach(function (raw) {
+    var lines = String(text).split(/\r?\n/);
+    // QX 脚本常把 [rewrite_local]/[mitm] 写在文件头 /* */ 注释里, 后面跟 JS 本体:
+    // 有段标记时只处理段内行, 段外 (注释说明/JS 代码) 直接忽略不警告;
+    // 无段标记的纯 rewrite 文件仍逐行解析 (含 hostname 行与未识别警告)。
+    var sectionRe = /^(?:\/\/\s*)?\[(rewrite_local|rewrite_remote|mitm|filter_local|filter_remote|task_local)\]\s*(?:\/\/.*)?$/i;
+    var hasSections = lines.some(function (l) { return sectionRe.test(l.trim()); });
+    var section = hasSections ? null : 'rewrite_local';
+    lines.forEach(function (raw) {
       var line = raw.trim();
       if (!line) return;
+      var sm = line.match(sectionRe);
+      if (sm) { section = sm[1].toLowerCase(); return; }
+      if (/^\[[^\]]+\]\s*(?:\/\/.*)?$/.test(line)) { // 未知段: 段内内容不归我们管
+        if (hasSections) section = null;
+        return;
+      }
+      if (/^\/\*+$/.test(line) || /^\*+$/.test(line)) return; // 注释块装饰行
+      if (line === '*/') { // 文件头注释结束, 之后是 JS 本体, 直到再出现已知段标记
+        if (hasSections) section = null;
+        return;
+      }
+      if (hasSections && !section) return;
       if (isCommentOrEmpty(line)) {
         var nm = line.match(/^#\s*(?:name|名称)\s*[:：]\s*(.+)$/i);
         if (nm && !model.meta.name) model.meta.name = nm[1].trim();
         return;
       }
-      if (/^\[(rewrite_local|rewrite_remote|mitm|filter_local|filter_remote|task_local)\]$/i.test(line)) return;
       var hm = line.match(/^hostname\s*=\s*(.+)$/i);
       if (hm) {
         hm[1].split(',').forEach(function (h) {
-          h = h.trim(); if (h && model.mitm.indexOf(h) < 0) model.mitm.push(h);
+          h = h.trim().replace(/\*\/$/, '').trim();
+          if (h && model.mitm.indexOf(h) < 0) model.mitm.push(h);
         });
         return;
       }
@@ -1190,7 +1210,7 @@
       'qx-rewrite': 'qx', 'shadowrocket-module': 'shadowrocket' };
     if (!target && typeTarget[type]) target = typeTarget[type];
     if (!target) target = 'surge';
-    var srcName = params.src ? String(params.src).split('/').pop() : '';
+    var srcName = params.src ? String(params.src).split(/[?#]/)[0].split('/').pop() : '';
     return convertModule(text, source, target, srcName);
   }
 
@@ -1287,7 +1307,7 @@
 '<div class="preview hidden" id="preview"><div class="preview-head"><b>转换预览</b><span id="previewStats"></span><span class="sp"></span><button id="previewToggle">折叠</button></div><pre id="previewBody"></pre></div>',
 '<div class="tip" id="tip"></div>',
 '</div>',
-'<p class="foot">转换不了的行会以「Converter 警告」注释附在产物末尾，不会静默丢失。</p>',
+'<p class="foot">转换不了的行会以「Converter 警告」注释附在产物末尾，不会静默丢失。<br>Converter 版本 ' + VERSION + '（页面没更新到这个版本就是脚本还没刷新）</p>',
 '</div><div id="toast">已复制</div><script>',
 'var $=function(id){return document.getElementById(id);};',
 'var state={type:"module",source:"auto",target:"surge"};',
@@ -1459,7 +1479,7 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-      parseConverterUrl: parseConverterUrl, isIndexUrl: isIndexUrl, isReloadUrl: isReloadUrl,
+      VERSION: VERSION, parseConverterUrl: parseConverterUrl, isIndexUrl: isIndexUrl, isReloadUrl: isReloadUrl,
       INDEX_HTML: INDEX_HTML, convert: convert, convertModule: convertModule,
       convertRuleSet: convertRuleSet, detectFormat: detectFormat,
       parseModule: parseModule, emitModule: emitModule, detectPlatform: detectPlatform,
