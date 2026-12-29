@@ -1190,7 +1190,8 @@
       'qx-rewrite': 'qx', 'shadowrocket-module': 'shadowrocket' };
     if (!target && typeTarget[type]) target = typeTarget[type];
     if (!target) target = 'surge';
-    return convertModule(text, source, target, params.filename);
+    var srcName = params.src ? String(params.src).split('/').pop() : '';
+    return convertModule(text, source, target, srcName);
   }
 
   // ---------- 网页操作界面 ----------
@@ -1447,6 +1448,7 @@
       try {
         var params = parsed.params;
         params.filename = parsed.filename;
+        params.src = parsed.src;
         var result = convert(data, params);
         respond(200, TEXT_HEADERS, result.text);
       } catch (e) {
