@@ -10,7 +10,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2026-12-29.6';
+  var VERSION = '2026-12-29.7';
   var JSON_HELPER = 'https://raw.githubusercontent.com/Qihua1/reka-rules/main/modules/blockAds-json.js';
   var QX_HELPER = 'https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js';
 
@@ -1561,7 +1561,7 @@
 '<div class="field"><input id="modName" placeholder="留空用原名" autocomplete="off" spellcheck="false"></div></div>',
 '<div><label for="modCategory">分类（可选）</label>',
 '<div class="field"><input id="modCategory" placeholder="如: 去广告" autocomplete="off" spellcheck="false"></div></div></div></div>',
-'<label>转换通知</label>',
+'<label>失败通知</label>',
 '<div class="seg" id="notifySeg"><button data-v="1" class="on">开</button><button data-v="0">关</button></div>',
 '<label>生成链接</label>',
 '<div class="out" id="out">填入源链接后自动生成</div>',
@@ -1723,8 +1723,9 @@
   function isPreviewRequest(params) {
     return !!(params && (params.preview === '1' || params.preview === 'true'));
   }
-  // 通知开关: 默认开。模块参数 notify (Surge/SR #!arguments, Loon [Argument] switch,
-  // 经脚本 argument 传入 $argument.notify) 是总开关, 关了就不弹;
+  // 失败通知开关: 默认开, 只在转换失败时弹, 成功不弹。模块参数 notify
+  // (Surge/SR #!arguments, Loon [Argument] switch, 经脚本 argument 传入
+  // $argument.notify) 是总开关, 关了失败也不弹;
   // 转换链接 notify=0 也关 (QX 无模块参数, 靠这个; 前端开关生成链接时带上)。
   function notifyValueOff(v) {
     return v === false || /^(0|false|off|no)$/i.test(String(v).trim());
@@ -1768,11 +1769,12 @@
     return name || '源文件';
   }
   function notifyConversion(parsed, ok, detail) {
+    if (ok) return; // 转换成功不弹通知, 只有失败才弹
     if (!parsed || isPreviewRequest(parsed.params)) return; // 前端预览不弹, 避免刷屏
-    if (!isNotifyEnabled(parsed.params)) return; // 通知开关关了不弹
+    if (!isNotifyEnabled(parsed.params)) return; // 失败通知开关关了不弹
     var body = sourceFileName(parsed.src) + ' → ' + targetLabel(parsed.params) +
       (detail ? '，' + detail : '');
-    notify('Converter', ok ? '转换成功' : '转换失败', body);
+    notify('Converter', '转换失败', body);
   }
 
   function main() {
@@ -1808,9 +1810,7 @@
         params.filename = parsed.filename;
         params.src = parsed.src;
         var result = convert(data, params);
-        var warnCount = (result.warnings || []).length;
-        notifyConversion(parsed, true, warnCount ? warnCount + ' 条警告' : '无警告');
-        respond(200, TEXT_HEADERS, result.text);
+        respond(200, TEXT_HEADERS, result.text); // 成功不弹通知
       } catch (e) {
         notifyConversion(parsed, false, e.message);
         respond(500, TEXT_HEADERS, '# Converter 转换异常: ' + e.message);

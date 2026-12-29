@@ -455,8 +455,9 @@ function runPlatform(globals) {
     $response: { headers: { 'X-Ad': '1', 'Content-Type': 'application/json' } }
   });
   ok(!('X-Ad' in arg.headers) && arg.headers['Content-Type'], 'helper qx header_del');
-  // 系统通知: 正式转换成功/失败弹, 前端预览 (preview=1) 不弹, Node 无通知 API 不报错
-  c.notify('Converter', '转换成功', 'node'); n++; console.log('ok - notify node no throw');
+  // 系统通知: 只有正式转换失败才弹, 成功不弹; 前端预览 (preview=1) 失败也不弹;
+  // Node 无通知 API 不报错
+  c.notify('Converter', '转换失败', 'node'); n++; console.log('ok - notify node no throw');
   ok(c.isPreviewRequest({ preview: '1' }) && !c.isPreviewRequest({}), 'isPreviewRequest');
   let notes = [];
   arg = await runPlatform({
@@ -464,16 +465,14 @@ function runPlatform(globals) {
     $notification: { post: (t, s, b) => notes.push([t, s, b]) },
     $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
   });
-  ok(notes.length === 1 && notes[0][0] === 'Converter' && notes[0][1] === '转换成功' &&
-     notes[0][2].includes('rules.list') && notes[0][2].includes('Clash') && notes[0][2].includes('无警告'),
-     'notify surge success with file/target/warnings');
+  ok(arg.response.status === 200 && notes.length === 0, 'notify surge success silent');
   notes = [];
   arg = await runPlatform({
     $request: { url: CONV_URL + '&preview=1' },
     $notification: { post: (t, s, b) => notes.push([t, s, b]) },
-    $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+    $httpClient: { get: (o, cb) => cb('boom', null, null) }
   });
-  ok(arg.response.status === 200 && notes.length === 0, 'notify preview suppressed');
+  ok(arg.response.status === 502 && notes.length === 0, 'notify preview failure suppressed');
   notes = [];
   arg = await runPlatform({
     $request: { url: CONV_URL },
@@ -488,12 +487,23 @@ function runPlatform(globals) {
     $notify: (t, s, b) => notes.push([t, s, b]),
     $request: { url: CONV_URL }
   });
-  ok(notes.length === 1 && notes[0][0] === 'Converter' && notes[0][1] === '转换成功', 'notify qx via $notify');
-  // 通知开关: 链接 notify=0 关; 模块参数 $argument.notify 关 (对象/JSON字符串/裸字符串);
-  // 模块参数是总开关, 链接 notify=1 也盖不过; 前端有开关且生成链接带 notify=
+  ok(arg.status === 'HTTP/1.1 200 OK' && notes.length === 0, 'notify qx success silent');
+  notes = [];
+  arg = await runPlatform({
+    $task: { fetch: o => Promise.reject({ error: 'boom' }) },
+    $notify: (t, s, b) => notes.push([t, s, b]),
+    $request: { url: CONV_URL }
+  });
+  ok(notes.length === 1 && notes[0][0] === 'Converter' && notes[0][1] === '转换失败' &&
+     notes[0][2].includes('rules.list'), 'notify qx failure via $notify');
+  // 失败通知开关: 链接 notify=0 关; 模块参数 $argument.notify 关 (对象/JSON字符串/裸字符串);
+  // 模块参数是总开关, 链接 notify=1 也盖不过; 关了失败也不弹;
+  // 前端开关文案为「失败通知」且生成链接带 notify=
   ok(c.isNotifyEnabled({}) && c.isNotifyEnabled({ notify: '1' }) &&
      !c.isNotifyEnabled({ notify: '0' }) && !c.isNotifyEnabled({ notify: 'false' }), 'isNotifyEnabled link param');
   has(c.INDEX_HTML, 'id="notifySeg"', 'index notify toggle');
+  has(c.INDEX_HTML, '<label>失败通知</label>', 'index notify label is failure-only');
+  ok(!c.INDEX_HTML.includes('转换通知'), 'index notify label not generic');
   has(c.INDEX_HTML, '&notify="+state.notify', 'index link carries notify');
   for (const [label, extra, url] of [
     ['link notify=0', {}, CONV_URL + '&notify=0'],
@@ -507,18 +517,19 @@ function runPlatform(globals) {
     arg = await runPlatform(Object.assign({
       $request: { url },
       $notification: { post: (t, s2, b) => notes.push([t, s2, b]) },
-      $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+      $httpClient: { get: (o, cb) => cb('boom', null, null) }
     }, extra));
-    ok(arg.response.status === 200 && notes.length === 0, 'notify suppressed: ' + label);
+    ok(arg.response.status === 502 && notes.length === 0, 'notify failure suppressed: ' + label);
   }
   notes = [];
   arg = await runPlatform({
     $request: { url: CONV_URL + '&notify=1' },
     $argument: { notify: true },
     $notification: { post: (t, s2, b) => notes.push([t, s2, b]) },
-    $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+    $httpClient: { get: (o, cb) => cb('boom', null, null) }
   });
-  ok(notes.length === 1, 'notify on: argument true + link notify=1');
+  ok(arg.response.status === 502 && notes.length === 1 && notes[0][1] === '转换失败',
+     'notify failure on: argument true + link notify=1');
   // 安装模块带 notify 参数 (QX 无参数靠链接)
   const fs2 = require('fs');
   has(fs2.readFileSync(__dirname + '/Converter.sgmodule', 'utf8'), 'notify:true', 'sgmodule notify argument default on');
@@ -527,6 +538,8 @@ function runPlatform(globals) {
   has(fs2.readFileSync(__dirname + '/Converter.plugin', 'utf8'), '{${notify}}', 'plugin passes notify to script');
   has(fs2.readFileSync(__dirname + '/Converter.module', 'utf8'), 'notify:true', 'sr module notify argument default on');
   has(fs2.readFileSync(__dirname + '/Converter.conf', 'utf8'), 'notify=0', 'qx conf documents notify=0 fallback');
+  has(fs2.readFileSync(__dirname + '/Converter.plugin', 'utf8'), 'tag=失败通知', 'plugin notify label failure-only');
+  has(fs2.readFileSync(__dirname + '/README.md', 'utf8'), '转换失败会弹系统通知（成功不弹）', 'readme notify failure-only');
   // 未知路径 404 不放行
   arg = await runPlatform({
     $request: { url: 'http://converter.hub/nope' },

@@ -17,4 +17,4 @@
 
 支持 Surge / Loon / Quantumult X / Shadowrocket 模块互转，规则集 Surge / Loon / QX / Shadowrocket / Clash 互转。
 
-转换成功/失败会弹系统通知，可在模块参数里关（notify，默认开）；QX 无模块参数，在前端关通知开关即可（链接带 `notify=0`）。
+转换失败会弹系统通知（成功不弹），可在模块参数里关（notify，默认开）；QX 无模块参数，在前端关失败通知开关即可（链接带 `notify=0`）。

@@ -3,7 +3,7 @@
 #!author=Muse
 #!category=工具
 #!arguments=notify:true
-#!arguments-desc=notify:\n转换通知开关, true 开 / false 关
+#!arguments-desc=notify:\n失败通知开关, 转换失败才弹, true 开 / false 关
 
 [General]
 force-http-engine-hosts = %APPEND% converter.hub, *.converter.hub, converter.local, *.converter.local
