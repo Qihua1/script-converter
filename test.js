@@ -374,7 +374,7 @@ has(r.text, 'AND,((DOMAIN-KEYWORD,ad),(DOMAIN-SUFFIX,example.com))', 'ruleset su
 // 前端预览
 has(c.INDEX_HTML, 'id="previewBtn"', 'frontend preview button');
 has(c.INDEX_HTML, 'id="previewBody"', 'frontend preview body');
-has(c.INDEX_HTML, 'fetch(l)', 'frontend preview fetch');
+has(c.INDEX_HTML, 'preview=1', 'frontend preview fetch carries preview flag');
 has(c.INDEX_HTML, 'Converter 警告', 'frontend preview warning count');
 has(c.INDEX_HTML, 'previewToggle', 'frontend preview collapse');
 
@@ -455,6 +455,40 @@ function runPlatform(globals) {
     $response: { headers: { 'X-Ad': '1', 'Content-Type': 'application/json' } }
   });
   ok(!('X-Ad' in arg.headers) && arg.headers['Content-Type'], 'helper qx header_del');
+  // 系统通知: 正式转换成功/失败弹, 前端预览 (preview=1) 不弹, Node 无通知 API 不报错
+  c.notify('Converter', '转换成功', 'node'); n++; console.log('ok - notify node no throw');
+  ok(c.isPreviewRequest({ preview: '1' }) && !c.isPreviewRequest({}), 'isPreviewRequest');
+  let notes = [];
+  arg = await runPlatform({
+    $request: { url: CONV_URL },
+    $notification: { post: (t, s, b) => notes.push([t, s, b]) },
+    $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+  });
+  ok(notes.length === 1 && notes[0][0] === 'Converter' && notes[0][1] === '转换成功' &&
+     notes[0][2].includes('rules.list') && notes[0][2].includes('Clash') && notes[0][2].includes('无警告'),
+     'notify surge success with file/target/warnings');
+  notes = [];
+  arg = await runPlatform({
+    $request: { url: CONV_URL + '&preview=1' },
+    $notification: { post: (t, s, b) => notes.push([t, s, b]) },
+    $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+  });
+  ok(arg.response.status === 200 && notes.length === 0, 'notify preview suppressed');
+  notes = [];
+  arg = await runPlatform({
+    $request: { url: CONV_URL },
+    $notification: { post: (t, s, b) => notes.push([t, s, b]) },
+    $httpClient: { get: (o, cb) => cb('boom', null, null) }
+  });
+  ok(arg.response.status === 502 && notes.length === 1 && notes[0][1] === '转换失败' &&
+     notes[0][2].includes('rules.list'), 'notify surge fetch failure');
+  notes = [];
+  arg = await runPlatform({
+    $task: { fetch: o => Promise.resolve({ statusCode: 200, headers: {}, body: 'DOMAIN-SUFFIX,bigo.tv\n' }) },
+    $notify: (t, s, b) => notes.push([t, s, b]),
+    $request: { url: CONV_URL }
+  });
+  ok(notes.length === 1 && notes[0][0] === 'Converter' && notes[0][1] === '转换成功', 'notify qx via $notify');
   // 未知路径 404 不放行
   arg = await runPlatform({
     $request: { url: 'http://converter.hub/nope' },

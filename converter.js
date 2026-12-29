@@ -10,7 +10,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2026-12-29.3';
+  var VERSION = '2026-12-29.4';
   var JSON_HELPER = 'https://raw.githubusercontent.com/Qihua1/reka-rules/main/modules/blockAds-json.js';
   var QX_HELPER = 'https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js';
 
@@ -1594,7 +1594,7 @@
 'var pv=$("preview"),body=$("previewBody"),stats=$("previewStats");',
 'pv.className="preview";previewOpen=true;body.style.display="";$("previewToggle").textContent="折叠";',
 'body.innerHTML="";stats.textContent="加载中…";$("previewBtn").disabled=true;',
-'fetch(l).then(function(r){return r.text().then(function(t){return{status:r.status,text:t};});})',
+'fetch(l+(l.indexOf("?")>=0?"&":"?")+"preview=1").then(function(r){return r.text().then(function(t){return{status:r.status,text:t};});})',
 '.then(function(res){$("previewBtn").disabled=false;',
 'var lines=res.text.replace(/\\n$/,"").split("\\n");',
 'var wm=res.text.match(/Converter 警告 \\((\\d+) 条\\)/);',
@@ -1662,6 +1662,47 @@
     }
   }
 
+  // 系统通知 (借鉴 Script Hub Env 的通知分发机制, 独立实现):
+  // Surge/Loon/Shadowrocket 用 $notification.post, QX 用 $notify, Node/无通知环境静默跳过
+  function notify(title, subtitle, body) {
+    try {
+      if (detectPlatform() === 'qx' && typeof $notify === 'function') {
+        $notify(title, subtitle, body);
+      } else if (typeof $notification !== 'undefined' && $notification &&
+                 typeof $notification.post === 'function') {
+        $notification.post(title, subtitle, body);
+      } else if (typeof $notify === 'function') {
+        $notify(title, subtitle, body);
+      }
+    } catch (e) { /* 通知失败不影响转换结果 */ }
+  }
+  function isPreviewRequest(params) {
+    return !!(params && (params.preview === '1' || params.preview === 'true'));
+  }
+  function targetLabel(params) {
+    params = params || {};
+    var target = String(params.target || '').toLowerCase();
+    if (!target) {
+      var typeTarget = { 'surge-module': 'surge', 'loon-plugin': 'loon',
+        'qx-rewrite': 'qx', 'shadowrocket-module': 'shadowrocket' };
+      target = typeTarget[String(params.type || '').toLowerCase()] || 'surge';
+    }
+    var labels = { surge: 'Surge', loon: 'Loon', qx: 'Quantumult X',
+      shadowrocket: 'Shadowrocket', clash: 'Clash' };
+    return labels[target] || target;
+  }
+  function sourceFileName(src) {
+    var name = String(src || '').split(/[?#]/)[0].split('/').pop() || '';
+    try { name = decodeURIComponent(name); } catch (e) {}
+    return name || '源文件';
+  }
+  function notifyConversion(parsed, ok, detail) {
+    if (!parsed || isPreviewRequest(parsed.params)) return; // 前端预览不弹, 避免刷屏
+    var body = sourceFileName(parsed.src) + ' → ' + targetLabel(parsed.params) +
+      (detail ? '，' + detail : '');
+    notify('Converter', ok ? '转换成功' : '转换失败', body);
+  }
+
   function main() {
     var url = (typeof $request !== 'undefined' && $request.url) || '';
     if (isReloadUrl(url)) {
@@ -1681,6 +1722,7 @@
     }
     fetchText(parsed.src, function (error, data) {
       if (error || !data) {
+        notifyConversion(parsed, false, '拉取源文件失败: ' + (error || 'empty'));
         respond(502, TEXT_HEADERS,
           '# Converter 拉取源文件失败: ' + (error || 'empty') + '\n# ' + parsed.src);
         return;
@@ -1690,8 +1732,11 @@
         params.filename = parsed.filename;
         params.src = parsed.src;
         var result = convert(data, params);
+        var warnCount = (result.warnings || []).length;
+        notifyConversion(parsed, true, warnCount ? warnCount + ' 条警告' : '无警告');
         respond(200, TEXT_HEADERS, result.text);
       } catch (e) {
+        notifyConversion(parsed, false, e.message);
         respond(500, TEXT_HEADERS, '# Converter 转换异常: ' + e.message);
       }
     });
@@ -1703,6 +1748,7 @@
       INDEX_HTML: INDEX_HTML, convert: convert, convertModule: convertModule,
       convertRuleSet: convertRuleSet, detectFormat: detectFormat,
       parseModule: parseModule, emitModule: emitModule, detectPlatform: detectPlatform,
+      notify: notify, notifyConversion: notifyConversion, isPreviewRequest: isPreviewRequest,
       // 兼容旧导出
       convertLoonPlugin: function (text) { return convertModule(text, 'loon', 'surge'); },
       convertQxRewrite: function (text) { return convertModule(text, 'qx', 'surge'); }
