@@ -75,7 +75,7 @@ let r = c.convert(LOON, { type: 'module', target: 'surge' });
 has(r.text, '#!arguments=proxy_policy:REJECT,hide_vip:true,mode:fast', 'loon->surge arguments');
 has(r.text, 'DOMAIN,bsbsb.top,{{{proxy_policy}}}', 'loon->surge PROXY placeholder');
 has(r.text, 'http-response-jq', 'loon->surge json.replace to jq');
-has(r.text, 'enable={{{hide_vip}}}', 'loon->surge gated json to script');
+has(r.text, '"enable":"{{{hide_vip}}}"', 'loon->surge gated json to script');
 has(r.text, 'type=cron, cronexp="0 8 * * *"', 'loon->surge cron');
 has(r.text, '[MITM]\nhostname = %APPEND% api.example.com', 'loon->surge mitm');
 
@@ -85,7 +85,7 @@ has(r.text, 'hostname = api.example.com', 'loon->qx hostname');
 has(r.text, 'url reject', 'loon->qx reject');
 has(r.text, '[filter_local]', 'loon->qx filter');
 has(r.text, 'host, bsbsb.top, proxy', 'loon->qx rule');
-ok(r.warnings.some(w => w.includes('JSON')), 'loon->qx json warning');
+ok(r.warnings.some(w => w.includes('QX 无对应写法')), 'loon->qx json warning');
 r = c.convert(LOON, { type: 'module', target: 'shadowrocket' });
 has(r.text, '[URL Rewrite]', 'loon->sr url rewrite');
 has(r.text, '{{{proxy_policy}}}', 'loon->sr placeholder');
@@ -150,6 +150,57 @@ r = c.convert(r.text, { type: 'rule-set', target: 'loon' });
 has(r.text, 'DOMAIN-SUFFIX,bigo.tv', 'qx->loon rules');
 r = c.convert(RULES, { type: 'rule-set', target: 'shadowrocket' });
 has(r.text, 'DOMAIN-KEYWORD,bigo', 'rules->shadowrocket');
+
+// Loon v2 动作补齐 (blockAds 回归样本)
+const LOON_V2 = `#!name=v2样本
+[Rewrite]
+request if \${url} ~= /^https:\\/\\/a\\.example\\.com\\/ad/ then reject(404)
+request if \${url} ~= /^https:\\/\\/b\\.example\\.com\\/ad/ then reject(200)
+request if \${url} ~= /^https:\\/\\/c\\.example\\.com\\/ad/ then reject_dict(200)
+request if \${url} ~= /^https:\\/\\/d\\.example\\.com\\/ad/ then reject_img(200)
+response if \${url} ~= /^https:\\/\\/e\\.example\\.com\\/splash/ then response.body.mock("json", \`{"code":0,"data":{}}\`, 200)
+response if \${url} ~= /^https:\\/\\/f\\.example\\.com\\/grpc/ then response.body.mock("text", "AAAAAAA=", 200, true) | response.header.set("grpc-status", "0")
+response if \${url} ~= /^https:\\/\\/g\\.example\\.com\\/tab/ then response.json.jq_file("https://example.com/tab.jq")
+request if \${url} ~= /^https:\\/\\/h\\.example\\.com\\/(.*)/ then redirect(302, "https://example.com/\${urlMatch.1}true")
+response if \${url} ~= /^https:\\/\\/i\\.example\\.com\\/cfg/ then response.body.mock_file("json", "https://example.com/cfg.json", 200)
+response if \${url} ~= /^https:\\/\\/j\\.example\\.com\\/feed/ then response.json.delete(["ads", "data.banner", "items[0].ad"])
+response if \${url} ~= /^https:\\/\\/k\\.example\\.com\\/feed/ then response.json.replace(["a.show", "b[0].is_show"], [false, null])
+request if \${url} ~= /^https:\\/\\/l\\.example\\.com\\/artist\\/(.*)&platform=iphone/ then url.replace("https://l.example.com/artist/\${urlMatch.1}&platform=ipad")
+^https?:\\/\\/m\\.example\\.com\\/ad reject-dict
+^https?:\\/\\/n\\.example\\.com\\/card response-body-json-jq 'del(.data.banner)'
+[Mitm]
+hostname = *.example.com
+`;
+r = c.convert(LOON_V2, { type: 'module', target: 'surge' });
+ok(r.warnings.length === 0, 'loon v2 -> surge zero warnings: ' + r.warnings.join(';'));
+has(r.text, 'a\\.example\\.com\\/ad - reject\n', 'reject(404) -> reject');
+has(r.text, 'b\\.example\\.com\\/ad - reject-200', 'reject(200) -> reject-200');
+has(r.text, 'c\\.example\\.com\\/ad - reject-dict', 'reject_dict(200) -> reject-dict');
+has(r.text, 'd\\.example\\.com\\/ad - reject-img', 'reject_img(200) -> reject-img');
+has(r.text, 'm\\.example\\.com\\/ad - reject-dict', 'old style reject-dict');
+has(r.text, '[Map Local]', 'mock -> map local section');
+has(r.text, 'data-type=text data="{\\"code\\":0,\\"data\\":{}}" status-code=200 header="Content-Type:application/json"', 'mock json -> map local text');
+has(r.text, 'data-type=base64 data="AAAAAAA=" status-code=200 header="grpc-status:0"', 'mock base64+header -> map local');
+has(r.text, 'data-type=file data="https://example.com/cfg.json"', 'mock_file -> map local file');
+has(r.text, '"op":"jq_file"', 'jq_file -> helper script');
+has(r.text, 'h\\.example\\.com\\/(.*) https://example.com/$1true 302', 'redirect(302,urlMatch) -> url rewrite');
+has(r.text, 'del(.ads, .data.banner, .items[0].ad)', 'delete([paths]) -> jq del');
+has(r.text, '.a.show = false | .b[0].is_show = null', 'replace([paths],[values]) -> jq');
+has(r.text, '"op":"url_replace"', 'url.replace -> helper script');
+has(r.text, 'del(.data.banner)', 'old style response-body-json-jq');
+// v2 往返 Loon: 动作还原
+r = c.convert(LOON_V2, { type: 'module', target: 'loon' });
+ok(r.warnings.length === 0, 'loon v2 -> loon zero warnings');
+has(r.text, 'response.body.mock("json", `{"code":0,"data":{}}`, 200)', 'mock roundtrip loon');
+has(r.text, '| response.header.set("grpc-status", "0")', 'mock header pipe roundtrip');
+has(r.text, 'response.json.jq_file("https://example.com/tab.jq")', 'jq_file roundtrip loon');
+has(r.text, 'redirect(302, "https://example.com/${urlMatch.1}true")', 'redirect roundtrip loon');
+has(r.text, 'response.json.delete(["ads", "data.banner", "items[0].ad"])', 'delete array roundtrip loon');
+has(r.text, 'url.replace("https://l.example.com/artist/${urlMatch.1}&platform=ipad")', 'url.replace roundtrip loon');
+// Surge Map Local -> Loon mock
+r = c.convert(c.convert(LOON_V2, { target: 'surge' }).text, { type: 'module', target: 'loon' });
+has(r.text, 'response.body.mock("json", `{"code":0,"data":{}}`, 200)', 'surge map local -> loon mock');
+has(r.text, 'response.body.mock_file("json", "https://example.com/cfg.json", 200)', 'surge map local file -> loon mock_file');
 
 // 前端与链接解析
 ok(c.isIndexUrl('http://converter.hub/'), 'index url');

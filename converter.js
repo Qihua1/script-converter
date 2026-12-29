@@ -88,6 +88,68 @@
     return m;
   }
 
+  // 按顶层逗号切分函数参数, 尊重引号/反引号/嵌套括号
+  function splitArgs(s) {
+    var out = [], cur = '', depth = 0, quote = null;
+    for (var i = 0; i < s.length; i++) {
+      var ch = s[i];
+      if (quote) {
+        cur += ch;
+        if (ch === '\\') { if (i + 1 < s.length) cur += s[++i]; }
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; cur += ch; continue; }
+      if (ch === '(' || ch === '[' || ch === '{') depth++;
+      if (ch === ')' || ch === ']' || ch === '}') depth--;
+      if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  // 去掉字符串字面量引号并反转义 (不 eval)
+  function unquote(s) {
+    s = String(s).trim();
+    if (s.length >= 2 && (s[0] === '"' || s[0] === "'" || s[0] === '`') && s[s.length - 1] === s[0]) {
+      var inner = s.slice(1, -1);
+      if (s[0] === '`') return inner.replace(/\\`/g, '`').replace(/\\\\/g, '\\');
+      return inner.replace(/\\(.)/g, function (m, c) {
+        return c === 'n' ? '\n' : c === 't' ? '\t' : c === 'r' ? '\r' : c;
+      });
+    }
+    return s;
+  }
+  // json 路径 -> jq 路径: a.b[0].c -> .a.b[0].c; 特殊键 -> ."key"
+  function pathToJq(path) {
+    return String(path).split('.').map(function (seg) {
+      var m = seg.match(/^([^\[]*)((?:\[\d+\])*)$/);
+      var key = m ? m[1] : seg, idx = m ? m[2] : '';
+      if (!key) return idx;
+      return (/^[A-Za-z_][\w]*$/.test(key) ? '.' + key : '."' + key.replace(/"/g, '\\"') + '"') + idx;
+    }).join('');
+  }
+  // 提取 prefix(...) 的参数串与剩余部分 (括号配平, 尊重引号)
+  function extractCall(action, prefix) {
+    if (action.indexOf(prefix + '(') !== 0) return null;
+    var start = prefix.length, depth = 0, quote = null;
+    for (var i = start; i < action.length; i++) {
+      var ch = action[i];
+      if (quote) {
+        if (ch === '\\') i++;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+      if (ch === '(') depth++;
+      if (ch === ')') { depth--; if (depth === 0) return { args: action.slice(start + 1, i), rest: action.slice(i + 1).trim() }; }
+    }
+    return null;
+  }
+  // ${urlMatch.N} <-> $N
+  function urlMatchToDollar(s) { return String(s).replace(/\$\{urlMatch\.(\d+)\}/g, '$$$1'); }
+  function dollarToUrlMatch(s) { return String(s).replace(/\$(\d+)/g, '${urlMatch.$1}'); }
+
   // ---------- 源格式识别 ----------
   function detectFormat(text, filename) {
     var fn = String(filename || '').toLowerCase();
@@ -197,7 +259,43 @@
       if (!isCommentOrEmpty(raw)) parseKvScript(raw.trim(), model);
     });
     (sec['Host'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.hosts.push(l.trim()); });
-    (sec['Map Local'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.mapLocal.push(l.trim()); });
+    (sec['Map Local'] || []).forEach(function (raw) {
+      if (isCommentOrEmpty(raw)) return;
+      var line = raw.trim();
+      var mm = line.match(/^(\S+)\s+(.+)$/);
+      var kv = {};
+      if (mm) {
+        var kre = /([\w-]+)=("(?:\\.|[^"])*"|\S+)/g, km;
+        while ((km = kre.exec(mm[2]))) kv[km[1]] = unquote(km[2]);
+      }
+      var dtype = (kv['data-type'] || 'file').toLowerCase();
+      if (mm && (dtype === 'text' || dtype === 'base64' || dtype === 'file' || dtype === 'tiny-gif')) {
+        if (dtype === 'tiny-gif') {
+          model.urlRewrite.push({ pattern: mm[1], replacement: '-', code: 'reject-img' });
+          return;
+        }
+        var headers = [], isJson = false;
+        (kv.header || '').split('|').forEach(function (h) {
+          var i = h.indexOf(':');
+          if (i < 0) return;
+          var name = h.slice(0, i).trim(), value = h.slice(i + 1).trim();
+          if (/^content-type$/i.test(name) && /json/i.test(value)) isJson = true;
+          else headers.push({ name: name, value: value });
+        });
+        var body = toInternal(kv.data || '');
+        var status = parseInt(kv['status-code'], 10) || 200;
+        model.jsonOps.push({ kind: 'response', pattern: mm[1],
+          op: dtype === 'file' ? 'mock_file' : 'mock',
+          mockType: isJson ? 'json' : 'text', body: body, status: status,
+          base64: dtype === 'base64', headers: headers, path: '', value: '', expr: '',
+          rawArgs: '"' + (isJson ? 'json' : 'text') + '", ' +
+            (dtype === 'base64' || dtype === 'file' ? '"' + body + '"' : '`' + body + '`') +
+            ', ' + status + (dtype === 'base64' ? ', true' : ''),
+          enableArg: '' });
+      } else {
+        model.mapLocal.push(line);
+      }
+    });
     (sec['Panel'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.panel.push(l.trim()); });
     parseMitmLines(sec['MITM'], model);
     model.sourceFormat = format;
@@ -235,23 +333,109 @@
         var pattern = um ? um[1] : (ue ? '^' + ue[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$' : null);
         var enableM = cond.match(/\$\{(\w+)\}\s*==\s*true/);
         if (!pattern) { model.warnings.push('v2 条件无法转换: ' + line); return; }
-        var rj = action.match(/^reject(-200|-img|-dict|-array|-drop)?$/i);
-        if (rj) { model.urlRewrite.push({ pattern: pattern, replacement: '-', code: 'reject' + (rj[1] || '') }); return; }
+        var enableArg = enableM ? enableM[1] : '';
+        // reject 系列: reject / reject(404) / reject(200) / reject_dict(200) / reject_img(200) / reject_array(200)
+        var rj = action.match(/^reject(?:_(dict|img|array|drop))?(?:\((\d+)\))?$/i);
+        if (rj) {
+          var code = rj[1] ? 'reject-' + rj[1].toLowerCase()
+            : (rj[2] === '200' ? 'reject-200' : 'reject');
+          model.urlRewrite.push({ pattern: pattern, replacement: '-', code: code });
+          return;
+        }
+        // redirect: 旧式 redirect <url> 与 v2 redirect(302, "<url ${urlMatch.N}>")
         var rd = action.match(/^redirect\s+(\S+)$/i);
         if (rd) { model.urlRewrite.push({ pattern: pattern, replacement: rd[1], code: '302' }); return; }
-        var jr = action.match(/^response\.json\.replace\(\s*"([^"]+)"\s*,\s*(.+)\)$/);
-        var jd = action.match(/^response\.json\.delete\(\s*"([^"]+)"\s*\)$/);
+        var rd2 = action.match(/^redirect\(\s*(302|307)\s*,\s*(.+)\)$/i);
+        if (rd2) {
+          model.urlRewrite.push({ pattern: pattern, replacement: urlMatchToDollar(unquote(rd2[2])), code: rd2[1] });
+          return;
+        }
+        // url.replace("<模板 ${urlMatch.N}>"): 透明改 URL (非重定向)
+        var ur = action.match(/^url\.replace\(\s*(.+)\)$/);
+        if (ur) {
+          model.jsonOps.push({ kind: 'request', pattern: pattern, op: 'url_replace', path: '', value: '',
+            expr: '', template: unquote(ur[1]), rawArgs: ur[1].trim(), enableArg: enableArg });
+          return;
+        }
+        // response.body.mock(type, body, status?, base64?) [| response.header.set("k","v")]...
+        // response.body.mock_file(type, url, status?)
+        var mockCall = extractCall(action, 'response.body.mock_file') || extractCall(action, 'response.body.mock');
+        if (mockCall && (!mockCall.rest || /^\|/.test(mockCall.rest))) {
+          var margs = splitArgs(mockCall.args);
+          var headers = [];
+          var hre = /response\.header\.(?:set|add)\("([^"]*)"\s*,\s*"([^"]*)"\)/g, hm2;
+          while ((hm2 = hre.exec(mockCall.rest || ''))) headers.push({ name: hm2[1], value: hm2[2] });
+          model.jsonOps.push({ kind: 'response', pattern: pattern,
+            op: action.indexOf('response.body.mock_file(') === 0 ? 'mock_file' : 'mock',
+            mockType: unquote(margs[0] || 'text'), body: unquote(margs[1] || ''),
+            status: parseInt(margs[2], 10) || 200, base64: /^true$/i.test(margs[3] || ''),
+            headers: headers, path: '', value: '', expr: '', rawArgs: mockCall.args.trim(), enableArg: enableArg });
+          return;
+        }
+        // response.json.jq_file("<url>")
+        var jqf = action.match(/^response\.json\.jq_file\(\s*(.+)\)$/);
+        if (jqf) {
+          model.jsonOps.push({ kind: kind, pattern: pattern, op: 'jq_file', url: unquote(jqf[1]),
+            path: '', value: '', expr: '', rawArgs: jqf[1].trim(), enableArg: enableArg });
+          return;
+        }
+        // response.json.replace("path", v) / replace([paths], [values])
+        var jr = action.match(/^response\.json\.replace\(\s*(.+)\)$/);
+        if (jr) {
+          var jargs = splitArgs(jr[1]);
+          if (/^\[/.test(jargs[0] || '')) {
+            model.jsonOps.push({ kind: kind, pattern: pattern, op: 'replace', arrayForm: true,
+              paths: splitArgs(jargs[0].slice(1, -1)).map(unquote),
+              values: splitArgs((jargs[1] || '[]').replace(/^\[|\]$/g, '')),
+              path: '', value: '', expr: '', rawArgs: jr[1].trim(), enableArg: enableArg });
+          } else {
+            model.jsonOps.push({ kind: kind, pattern: pattern, op: 'replace', arrayForm: false,
+              paths: [unquote(jargs[0] || '')], values: [jargs.slice(1).join(', ')],
+              path: unquote(jargs[0] || ''), value: jargs.slice(1).join(', '), expr: '',
+              rawArgs: jr[1].trim(), enableArg: enableArg });
+          }
+          return;
+        }
+        // response.json.delete("path") / delete([paths])
+        var jd = action.match(/^response\.json\.delete\(\s*(.+)\)$/);
+        if (jd) {
+          var darg = jd[1].trim();
+          var paths = /^\[/.test(darg) ? splitArgs(darg.slice(1, -1)).map(unquote) : [unquote(darg)];
+          model.jsonOps.push({ kind: kind, pattern: pattern, op: 'delete', arrayForm: /^\[/.test(darg),
+            paths: paths, path: paths[0] || '', value: '', expr: '', rawArgs: darg, enableArg: enableArg });
+          return;
+        }
         var jq = action.match(/^response\.json\.jq\(\s*(.+)\)$/);
-        var br = action.match(/^response\.body\.replace\(\s*\/(.+)\/[a-z]*\s*,\s*"((?:\\.|[^"])*)"\s*\)$/);
-        if (jr) model.jsonOps.push({ kind: kind, pattern: pattern, op: 'replace', path: jr[1], value: jr[2].trim(), expr: '', enableArg: enableM ? enableM[1] : '' });
-        else if (jd) model.jsonOps.push({ kind: kind, pattern: pattern, op: 'delete', path: jd[1], value: '', expr: '', enableArg: enableM ? enableM[1] : '' });
-        else if (jq) model.jsonOps.push({ kind: kind, pattern: pattern, op: 'jq', path: '', value: '', expr: jq[1].trim().replace(/^"|"$/g, '').replace(/^`|`$/g, ''), enableArg: enableM ? enableM[1] : '' });
-        else if (br) model.bodyRewrite.push({ kind: kind, pattern: pattern, jq: '', find: br[1], replace: br[2] });
-        else model.warnings.push('v2 动作未支持: ' + action);
+        if (jq) {
+          model.jsonOps.push({ kind: kind, pattern: pattern, op: 'jq', path: '', value: '',
+            expr: unquote(jq[1].trim()), rawArgs: jq[1].trim(), enableArg: enableArg });
+          return;
+        }
+        var br = action.match(/^(?:response|request)\.body\.replace\(\s*\/(.+)\/[a-z]*\s*,\s*"((?:\\.|[^"])*)"\s*\)$/);
+        if (br) { model.bodyRewrite.push({ kind: kind, pattern: pattern, jq: '', find: br[1], replace: br[2] }); return; }
+        // response.header.set/add/delete("k","v")
+        var hs = action.match(/^(response|request)\.header\.(set|add|delete)\(\s*"([^"]*)"(?:\s*,\s*"((?:\\.|[^"])*)")?\s*\)$/);
+        if (hs) {
+          model.headerRewrite.push({ kind: hs[1], pattern: pattern,
+            action: hs[2] === 'delete' ? 'header-del' : hs[2] === 'add' ? 'header-add' : 'header-replace',
+            header: hs[3], value: hs[4] || '' });
+          return;
+        }
+        model.warnings.push('v2 动作未支持: ' + action);
         return;
       }
       var old = line.match(/^(\S+)\s+(\S+)\s+(302|307|reject(?:-\w+)?)$/i);
       if (old) { model.urlRewrite.push({ pattern: old[1], replacement: old[2], code: old[3].toLowerCase() }); return; }
+      // 旧式两段: <pattern> reject-dict / reject / REJECT
+      var old2 = line.match(/^(\S+)\s+(reject(?:-\w+)?)$/i);
+      if (old2) { model.urlRewrite.push({ pattern: old2[1], replacement: '-', code: old2[2].toLowerCase() }); return; }
+      // 旧式 jq: <pattern> response-body-json-jq '<jq>'
+      var oldJq = line.match(/^(\S+)\s+(response|request)-body-json-jq\s+'(.+)'$/);
+      if (oldJq) {
+        model.jsonOps.push({ kind: oldJq[2], pattern: oldJq[1], op: 'jq', path: '', value: '',
+          expr: oldJq[3], rawArgs: '`' + oldJq[3] + '`', enableArg: '' });
+        return;
+      }
       model.warnings.push('Rewrite 未识别: ' + line);
     });
     var idx = 0;
@@ -440,28 +624,69 @@
       if (b.jq) bodyLines.push('http-' + b.kind + '-jq ' + b.pattern + ' ' + sub(b.jq));
       else bodyLines.push('http-' + b.kind + ' ' + b.pattern + ' ' + b.find + ' ' + sub(b.replace));
     });
+    var mapLocalLines = [];
+    function helperScript(op, helperOp, expr, requiresBody) {
+      sIdx++;
+      scripts.push({ name: 'conv-json' + sIdx, kind: 'http-' + op.kind, pattern: op.pattern,
+        scriptPath: JSON_HELPER, requiresBody: requiresBody !== false, timeout: '60',
+        enableArg: op.enableArg || '',
+        argument: JSON.stringify({ op: helperOp, expr: expr }), cronexp: '' });
+    }
     model.jsonOps.forEach(function (op) {
-      var expr = op.op === 'replace' ? '.' + op.path + ' = ' + op.value
-        : op.op === 'delete' ? 'del(.' + op.path + ')' : op.expr;
+      if (op.op === 'mock' || op.op === 'mock_file') {
+        if (!op.enableArg && target === 'surge') {
+          // Map Local 原生表达: text/base64/file(URL) + status-code + header
+          var hdrs = [];
+          if (op.mockType === 'json') hdrs.push('Content-Type:application/json');
+          (op.headers || []).forEach(function (h) { hdrs.push(h.name + ':' + h.value); });
+          var esc = function (s) { return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"'); };
+          mapLocalLines.push(op.pattern +
+            ' data-type=' + (op.op === 'mock_file' ? 'file' : op.base64 ? 'base64' : 'text') +
+            ' data="' + esc(op.body) + '" status-code=' + (op.status || 200) +
+            (hdrs.length ? ' header="' + esc(hdrs.join('|')) + '"' : ''));
+        } else {
+          helperScript(op, op.op, '(' + (op.rawArgs || '') + ')');
+        }
+        return;
+      }
+      if (op.op === 'jq_file' || op.op === 'url_replace') {
+        helperScript(op, op.op, '(' + (op.rawArgs || '') + ')', op.op === 'jq_file');
+        return;
+      }
+      var paths = op.paths && op.paths.length ? op.paths : [op.path];
+      var expr = op.op === 'replace'
+        ? paths.map(function (p, i) { return pathToJq(p) + ' = ' + ((op.values || [])[i] !== undefined ? op.values[i] : op.value); }).join(' | ')
+        : op.op === 'delete' ? 'del(' + paths.map(pathToJq).join(', ') + ')'
+        : op.expr;
       if (!op.enableArg) {
         bodyLines.push('http-' + op.kind + '-jq ' + op.pattern + ' ' + sub(expr));
+      } else if (op.op === 'replace' || op.op === 'delete') {
+        helperScript(op, 'json_' + op.op, '(' + (op.rawArgs || '') + ')');
       } else {
-        sIdx++;
-        scripts.push({ name: 'conv-json' + sIdx, kind: 'http-' + op.kind, pattern: op.pattern,
-          scriptPath: JSON_HELPER, requiresBody: true, timeout: '60', enableArg: op.enableArg,
-          argument: JSON.stringify({ op: 'jq', expr: '(`' + expr + '`)' }), cronexp: '' });
+        helperScript(op, 'jq', '(`' + expr + '`)');
       }
     });
     if (bodyLines.length) { out.push('[Body Rewrite]'); out.push.apply(out, bodyLines); out.push(''); }
-    if (model.mapLocal.length) {
-      if (target === 'surge') { out.push('[Map Local]'); out.push.apply(out, model.mapLocal); out.push(''); }
-      else warnings.push('Map Local 在 ' + label + ' 无对应写法, 已省略 ' + model.mapLocal.length + ' 条');
+    if (model.mapLocal.length || mapLocalLines.length) {
+      if (target === 'surge') {
+        out.push('[Map Local]');
+        out.push.apply(out, model.mapLocal);
+        out.push.apply(out, mapLocalLines);
+        out.push('');
+      } else if (model.mapLocal.length) {
+        warnings.push('Map Local 在 ' + label + ' 无对应写法, 已省略 ' + model.mapLocal.length + ' 条');
+      }
     }
     if (scripts.length) {
       out.push('[Script]');
       scripts.forEach(function (s) {
         var argument = s.argument || '';
-        if (s.enableArg) argument = 'enable=${' + s.enableArg + '}' + (argument ? '&' + argument : '');
+        if (s.enableArg && argument[0] === '{') {
+          // 配套脚本读 JSON argument: 开关以字符串注入, 模板替换后为 "true"/"false"
+          argument = argument.replace(/^\{/, '{"enable":"${' + s.enableArg + '}",');
+        } else if (s.enableArg) {
+          argument = 'enable=${' + s.enableArg + '}' + (argument ? '&' + argument : '');
+        }
         if (s.kind === 'cron') {
           out.push(s.name + ' = type=cron, cronexp="' + s.cronexp + '", timeout=' + (s.timeout || 60) +
             ', script-path=' + s.scriptPath + (argument ? ', argument=' + sub(argument) : ''));
@@ -521,14 +746,30 @@
     }
     var rewrite = [];
     model.urlRewrite.forEach(function (u) {
-      rewrite.push(u.pattern + ' ' + u.replacement + ' ' + u.code);
+      if ((u.code === '302' || u.code === '307') && /\$\d/.test(u.replacement)) {
+        rewrite.push('request if ${url} ~= /' + u.pattern + '/ then redirect(' + u.code +
+          ', "' + dollarToUrlMatch(u.replacement) + '")');
+      } else {
+        rewrite.push(u.pattern + ' ' + u.replacement + ' ' + u.code);
+      }
     });
     model.jsonOps.forEach(function (op) {
       var cond = (op.enableArg ? '${' + op.enableArg + '} == true && ' : '') +
         '${url} ~= /' + op.pattern + '/';
-      var action = op.op === 'replace' ? 'response.json.replace("' + op.path + '", ' + op.value + ')'
-        : op.op === 'delete' ? 'response.json.delete("' + op.path + '")'
-        : 'response.json.jq(`' + op.expr + '`)';
+      var action;
+      if (op.op === 'mock' || op.op === 'mock_file' || op.op === 'jq_file' || op.op === 'url_replace') {
+        var fn = { mock: 'response.body.mock', mock_file: 'response.body.mock_file',
+          jq_file: 'response.json.jq_file', url_replace: 'url.replace' }[op.op];
+        action = fn + '(' + (op.rawArgs || '') + ')';
+        (op.headers || []).forEach(function (h) {
+          action += ' | response.header.set("' + h.name + '", "' + h.value + '")';
+        });
+      } else if (op.op === 'replace' || op.op === 'delete') {
+        action = 'response.json.' + op.op + '(' + (op.rawArgs ||
+          ('"' + op.path + '"' + (op.op === 'replace' ? ', ' + op.value : ''))) + ')';
+      } else {
+        action = 'response.json.jq(`' + op.expr + '`)';
+      }
       rewrite.push(op.kind + ' if ' + cond + ' then ' + action);
     });
     model.bodyRewrite.forEach(function (b) {
@@ -607,7 +848,8 @@
       out.push(h.pattern + ' url ' + h.kind + '-header ' + h.header + ' ' + h.kind + '-header ' + sub(h.value));
     });
     model.jsonOps.forEach(function (op) {
-      warnings.push('QX 无 JSON 字段操作写法, 已省略: ' + op.pattern + ' (' + op.op + ' ' + (op.path || op.expr) + ')');
+      warnings.push('QX 无对应写法, 已省略: ' + op.pattern + ' (' + op.op + ' ' +
+        (op.path || op.url || op.template || op.expr || '') + ')');
     });
     model.scripts.forEach(function (s) {
       if (s.kind === 'cron') {
