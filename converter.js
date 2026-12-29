@@ -363,8 +363,8 @@
         var sp = sc[2].split('#');
         model.scripts.push({
           name: 'qx' + idx,
-          kind: sc[1].indexOf('response') === 0 || sc[1] === 'echo-response' ? 'http-response' : 'http-request',
-          pattern: pattern, scriptPath: sp[0], requiresBody: /body/.test(sc[1]) || sc[1] === 'echo-response',
+          kind: sc[1].indexOf('response') === 0 ? 'http-response' : 'http-request',
+          pattern: pattern, scriptPath: sp[0], requiresBody: /body/.test(sc[1]),
           argument: sp.slice(1).join('#'), cronexp: '', timeout: '60', enableArg: '',
           echo: sc[1] === 'echo-response'
         });
@@ -806,44 +806,79 @@
     return /^https?:\/\/converter\.(hub|local)\/reload/.test(String(url || ''));
   }
 
-  // ---------- Surge 运行环境 ----------
+  // ---------- 运行环境 (Surge/SR/Loon/QX) ----------
   var HTML_HEADERS = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'POST,GET,OPTIONS,PUT,DELETE',
     'Access-Control-Allow-Headers': 'Origin, X-Requested-With, Content-Type, Accept' };
   var TEXT_HEADERS = { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*' };
 
+  // ---------- 平台兼容层 (Surge / Shadowrocket / Loon / Quantumult X) ----------
+  // QX: $task.fetch + script-echo-response 的 $done({status:'HTTP/1.1 200 OK',headers,body})
+  // Surge/SR/Loon: $httpClient.get(opts, cb(error,response,data)) + $done({response:{status,headers,body}})
+  function detectPlatform() {
+    if (typeof $task !== 'undefined' && $task && typeof $task.fetch === 'function') return 'qx';
+    if (typeof $loon !== 'undefined') return 'loon';
+    if (typeof $environment !== 'undefined' && $environment &&
+        /shadowrocket/i.test(String($environment['script-name'] || '') + String($environment.system || ''))) return 'shadowrocket';
+    return 'surge';
+  }
+  var STATUS_TEXT = { 200: 'OK', 404: 'Not Found', 500: 'Internal Server Error', 502: 'Bad Gateway' };
+  var doneCalled = false;
+  function respond(status, headers, body) {
+    if (doneCalled) return;
+    doneCalled = true;
+    if (detectPlatform() === 'qx') {
+      $done({ status: 'HTTP/1.1 ' + status + ' ' + (STATUS_TEXT[status] || ''), headers: headers, body: body });
+    } else {
+      $done({ response: { status: status, headers: headers, body: body } });
+    }
+  }
+  function fetchText(url, cb) {
+    var headers = { 'User-Agent': 'converter/2.0.0' };
+    if (detectPlatform() === 'qx') {
+      $task.fetch({ url: url, method: 'GET', headers: headers }).then(function (resp) {
+        cb(null, resp && resp.body);
+      }, function (reason) {
+        cb((reason && (reason.error || reason.message)) || 'fetch failed', null);
+      });
+    } else {
+      $httpClient.get({ url: url, timeout: 60, headers: headers }, function (error, response, data) {
+        cb(error || null, data);
+      });
+    }
+  }
+
   function main() {
     var url = (typeof $request !== 'undefined' && $request.url) || '';
     if (isReloadUrl(url)) {
-      $done({ response: { status: 200, headers: HTML_HEADERS,
-        body: '<meta charset="UTF-8"><h1>Converter 已就绪</h1><p>更新模块后若页面没变化, 请杀掉 Surge 后台重新打开, 再访问 <a href="http://converter.hub/">converter.hub</a>。</p><a href="surge://">点此打开 Surge</a>' } });
+      respond(200, HTML_HEADERS,
+        '<meta charset="UTF-8"><h1>Converter 已就绪</h1><p>更新模块后若页面没变化, 请杀掉代理软件后台重新打开, 再访问 <a href="http://converter.hub/">converter.hub</a>。</p>');
       return;
     }
     if (isIndexUrl(url)) {
-      $done({ response: { status: 200, headers: HTML_HEADERS, body: INDEX_HTML } });
+      respond(200, HTML_HEADERS, INDEX_HTML);
       return;
     }
     var parsed = parseConverterUrl(url);
     if (!parsed) {
-      $done({ response: { status: 404, headers: HTML_HEADERS,
-        body: '<meta charset="UTF-8"><h1>Converter: 路径不对</h1><p>操作界面在 <a href="http://converter.hub/">http://converter.hub/</a></p>' } });
+      respond(404, HTML_HEADERS,
+        '<meta charset="UTF-8"><h1>Converter: 路径不对</h1><p>操作界面在 <a href="http://converter.hub/">http://converter.hub/</a></p>');
       return;
     }
-    $httpClient.get({ url: parsed.src, timeout: 60, headers: { 'User-Agent': 'converter/2.0.0' } }, function (error, response, data) {
+    fetchText(parsed.src, function (error, data) {
       if (error || !data) {
-        $done({ response: { status: 502, headers: TEXT_HEADERS,
-          body: '# Converter 拉取源文件失败: ' + (error || 'empty') + '\n# ' + parsed.src } });
+        respond(502, TEXT_HEADERS,
+          '# Converter 拉取源文件失败: ' + (error || 'empty') + '\n# ' + parsed.src);
         return;
       }
       try {
         var params = parsed.params;
         params.filename = parsed.filename;
         var result = convert(data, params);
-        $done({ response: { status: 200, headers: TEXT_HEADERS, body: result.text } });
+        respond(200, TEXT_HEADERS, result.text);
       } catch (e) {
-        $done({ response: { status: 500, headers: TEXT_HEADERS,
-          body: '# Converter 转换异常: ' + e.message } });
+        respond(500, TEXT_HEADERS, '# Converter 转换异常: ' + e.message);
       }
     });
   }
@@ -853,7 +888,7 @@
       parseConverterUrl: parseConverterUrl, isIndexUrl: isIndexUrl, isReloadUrl: isReloadUrl,
       INDEX_HTML: INDEX_HTML, convert: convert, convertModule: convertModule,
       convertRuleSet: convertRuleSet, detectFormat: detectFormat,
-      parseModule: parseModule, emitModule: emitModule,
+      parseModule: parseModule, emitModule: emitModule, detectPlatform: detectPlatform,
       // 兼容旧导出
       convertLoonPlugin: function (text) { return convertModule(text, 'loon', 'surge'); },
       convertQxRewrite: function (text) { return convertModule(text, 'qx', 'surge'); }

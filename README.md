@@ -1,13 +1,25 @@
 # Converter — 本地脚本版模块/规则集互转器
 
-类似 Script Hub 的本地版：转换跑在手机上的 Surge 脚本里，不需要服务器。支持 Surge / Loon / Quantumult X / Shadowrocket 模块互转，规则集互转 Clash，输出按各软件自己的写法生成。
+类似 Script Hub 的本地版：转换跑在手机上的代理软件脚本里（Surge/Loon/Quantumult X/Shadowrocket 均可安装），不需要服务器。支持 Surge / Loon / Quantumult X / Shadowrocket 模块互转，规则集互转 Clash，输出按各软件自己的写法生成。
 
-## 安装
+## 安装（各平台拉取链接）
 
-1. 把 `converter.js` 放到一个 Surge 能拉到的地址（自己的 GitHub 仓库 raw 链接即可）。
-2. 在 Surge 里安装 `Converter.sgmodule`，参数 `script_url` 改成上一步的链接（默认指向示例仓库）。
-3. 开启模块。模块带 `[General] force-http-engine-hosts = %APPEND% converter.hub, *.converter.hub` 把假域名强制送进 Surge 的 HTTP 引擎（这是 Script Hub 拦截 script.hub 的关键机制），并把域名加入 MITM hostname 以兼容 https 写法。不要给 converter.hub 加 `[Host]` 指向 127.0.0.1 或 DIRECT 规则，那样请求会去连本机不存在的服务、页面无反应。
-4. 更新模块后若页面没变化，杀掉 Surge 后台重新打开再试（模块脚本有缓存）。
+四个平台共用同一份 `converter.js`（已做脚本 API 兼容层），安装对应模块后浏览器打开 http://converter.hub/ 即可：
+
+| 平台 | 安装模块 | 拉取链接 |
+|---|---|---|
+| Surge | `Converter.sgmodule` | https://raw.githubusercontent.com/Qihua1/script-converter/main/Converter.sgmodule |
+| Loon | `Converter.plugin` | https://raw.githubusercontent.com/Qihua1/script-converter/main/Converter.plugin |
+| Quantumult X | `Converter.conf`（rewrite_remote 资源） | https://raw.githubusercontent.com/Qihua1/script-converter/main/Converter.conf |
+| Shadowrocket | `Converter.module` | https://raw.githubusercontent.com/Qihua1/script-converter/main/Converter.module |
+
+各平台拦截假域名的机制（仿 Script Hub 各平台模块）：
+- Surge / Shadowrocket：`[General] force-http-engine-hosts = %APPEND% converter.hub, *.converter.hub` 把假域名强制送进 HTTP 引擎，`[Script] type=http-request` 拦截，`[MITM] hostname` 兼容 https。不要给 converter.hub 加 `[Host]` 指向 127.0.0.1 或 DIRECT 规则，那样请求会去连本机不存在的服务、页面无反应。
+- Loon：无 force-http-engine-hosts，靠 Script v2 `request if ${url} ~= /^https?:\/\/converter\.hub\/.../ then script(...)` 按 URL 拦截 + `[MITM] hostname`。
+- Quantumult X：`^https?://converter\.hub/... url script-echo-response <converter.js>`，脚本直接构造响应不发真实请求，文件自带 `hostname = converter.hub, ...`。
+- 脚本兼容层：QX 用 `$task.fetch` 拉源、`$done({status:'HTTP/1.1 200 OK',headers,body})` 返回；Surge/Shadowrocket/Loon 用 `$httpClient.get` 回调、`$done({response:{status,headers,body}})` 返回。
+
+更新模块后若页面没变化，杀掉代理软件后台重新打开再试（模块脚本有缓存；Surge 拉到旧版时给链接加 `?v=2` 绕缓存）。
 
 ## 网页操作界面
 
@@ -87,8 +99,8 @@ http://converter.hub/file/_start_/https://example.com/rules.list/_end_/rules.yam
 
 ## 注意
 
-- 脚本在 Surge JS 环境运行（`$request`/`$httpClient`/`$done`），拉源文件走手机当前网络，源站需要能直连或已分流。
+- 脚本在各平台 JS 环境运行（兼容层处理 `$httpClient`/`$task.fetch` 与 `$done` 格式差异），拉源文件走手机当前网络，源站需要能直连或已分流。
 - 大插件（如 blockAds 1.6 万行）转换在手机上可能要几秒，模块脚本超时已设 300 秒。
 - 原脚本的 enable 开关只是以 argument 传入，原脚本不读参数的话开关不真正控制启停（Surge 模块无条件启用机制）。
 - reject-dict/array/img 在 Surge URL Rewrite 里原样保留动作名，个别版本不支持时看警告注释改 Map Local。
-- 本地测试：`node test.js`（覆盖各方向互转样本、规则集、前端与链接解析）。
+- 本地测试：`node test.js`（覆盖各方向互转样本、规则集、前端、链接解析与 Surge/Loon/QX 脚本环境模拟）。

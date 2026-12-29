@@ -163,4 +163,60 @@ has(c.INDEX_HTML, 'surge:///install-module?url=', 'frontend surge import');
 const p = c.parseConverterUrl('http://converter.hub/file/_start_/https://example.com/a.plugin/_end_/a.sgmodule?type=module&target=loon');
 ok(p && p.src === 'https://example.com/a.plugin' && p.params.target === 'loon', 'parse converter url');
 
-console.log('\n全部 ' + n + ' 项断言通过');
+// 各平台脚本环境模拟 (vm 加载 converter.js, 无 module 时自动跑 main)
+const fs = require('fs');
+const vm = require('vm');
+const SRC = fs.readFileSync(__dirname + '/converter.js', 'utf8');
+const CONV_URL = 'http://converter.hub/file/_start_/https://example.com/rules.list/_end_/rules.yaml?type=rule-set&target=clash';
+function runPlatform(globals) {
+  return new Promise(resolve => {
+    const sandbox = Object.assign({ console, setTimeout }, globals);
+    sandbox.$done = arg => resolve(arg);
+    vm.createContext(sandbox);
+    vm.runInContext(SRC, sandbox);
+  });
+}
+(async () => {
+  // Surge / Shadowrocket: $httpClient + $done({response})
+  let arg = await runPlatform({
+    $request: { url: 'http://converter.hub/' },
+    $httpClient: { get: (o, cb) => cb(null, { status: 200 }, '') }
+  });
+  ok(arg.response.status === 200 && arg.response.body.includes('<html'), 'surge env index');
+  arg = await runPlatform({
+    $request: { url: CONV_URL },
+    $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+  });
+  ok(arg.response.status === 200 && arg.response.body.includes('DOMAIN-SUFFIX,bigo.tv,PROXY'), 'surge env convert');
+  // Loon: $loon 标识 + $httpClient 同签名
+  arg = await runPlatform({
+    $loon: '3.5.5',
+    $request: { url: CONV_URL },
+    $httpClient: { get: (o, cb) => cb(null, { status: 200 }, 'DOMAIN-SUFFIX,bigo.tv\n') }
+  });
+  ok(arg.response.status === 200 && arg.response.body.includes('payload:'), 'loon env convert');
+  // QX: $task.fetch Promise + $done({status:'HTTP/1.1 ...'})
+  arg = await runPlatform({
+    $task: { fetch: o => Promise.resolve({ statusCode: 200, headers: {}, body: 'DOMAIN-SUFFIX,bigo.tv\n' }) },
+    $request: { url: CONV_URL }
+  });
+  ok(arg.status === 'HTTP/1.1 200 OK' && arg.body.includes('payload:'), 'qx env convert');
+  arg = await runPlatform({
+    $task: { fetch: o => Promise.reject({ error: 'boom' }) },
+    $request: { url: CONV_URL }
+  });
+  ok(arg.status.startsWith('HTTP/1.1 502') && arg.body.includes('拉取源文件失败'), 'qx env fetch fail 502');
+  arg = await runPlatform({
+    $task: { fetch: o => Promise.resolve({ statusCode: 200, body: '' }) },
+    $request: { url: 'http://converter.hub/' }
+  });
+  ok(arg.status === 'HTTP/1.1 200 OK' && arg.headers['Content-Type'].includes('text/html'), 'qx env index');
+  // 未知路径 404 不放行
+  arg = await runPlatform({
+    $request: { url: 'http://converter.hub/nope' },
+    $httpClient: { get: (o, cb) => cb(null, {}, '') }
+  });
+  ok(arg.response.status === 404, 'unknown path 404');
+
+  console.log('\n全部 ' + n + ' 项断言通过');
+})().catch(e => { console.error(e); process.exit(1); });
