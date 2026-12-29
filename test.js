@@ -558,7 +558,10 @@ function runPlatform(globals) {
   // 四份安装模块的前端脚本 pattern 都匹配图标路径 (否则请求到不了脚本)
   for (const f of ['Converter.sgmodule', 'Converter.plugin', 'Converter.conf', 'Converter.module']) {
     has(fs2.readFileSync(__dirname + '/' + f, 'utf8'), 'favicon\\.(ico|svg)', f + ' pattern matches favicon');
+    has(fs2.readFileSync(__dirname + '/' + f, 'utf8'), '($|\\?|edit\\/', f + ' pattern matches frontend query string');
   }
+  ok(/^https?:\/\/converter\.(hub|local)\/($|\?|edit\/|reload|favicon\.(ico|svg)|apple-touch-icon(-precomposed)?\.png)/.test('http://converter.hub/?v=6'),
+     'frontend pattern matches cache-busting query');
 
 
   // 自定义命名/分类: name=/category= 覆盖产物 meta, 规则集忽略
