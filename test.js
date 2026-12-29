@@ -533,6 +533,32 @@ function runPlatform(globals) {
     $httpClient: { get: (o, cb) => cb(null, {}, '') }
   });
   ok(arg.response.status === 404, 'unknown path 404');
+  // favicon: 莫比乌斯环 SVG 内嵌 data URI + apple-touch-icon PNG 180 + /favicon.ico 路由
+  has(c.INDEX_HTML, '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,', 'index favicon svg data uri');
+  has(c.INDEX_HTML, '<link rel="apple-touch-icon" sizes="180x180" href="data:image/png;base64,', 'index apple-touch-icon png data uri');
+  has(c.FAVICON_SVG, 'viewBox="0 0 64 64"', 'favicon svg viewBox');
+  has(c.FAVICON_SVG, 'id="tw"', 'favicon mobius twist gradient');
+  ok(c.isFaviconUrl('http://converter.hub/favicon.ico') &&
+     c.isFaviconUrl('http://converter.local/favicon.svg') &&
+     c.isFaviconUrl('http://converter.hub/apple-touch-icon.png') &&
+     c.isFaviconUrl('http://converter.hub/apple-touch-icon-precomposed.png?v=1') &&
+     !c.isFaviconUrl('http://converter.hub/') &&
+     !c.isFaviconUrl('http://converter.hub/file/_start_/x'), 'isFaviconUrl');
+  arg = await runPlatform({
+    $request: { url: 'http://converter.hub/favicon.ico' },
+    $httpClient: { get: (o, cb) => cb(null, {}, '') }
+  });
+  ok(arg.response.status === 200 && arg.response.headers['Content-Type'] === 'image/svg+xml' &&
+     arg.response.body === c.FAVICON_SVG, 'favicon.ico route returns svg');
+  // apple-touch-icon PNG 真的是 180x180 PNG (解码 data URI 查 IHDR)
+  const pngB64 = c.INDEX_HTML.match(/apple-touch-icon" sizes="180x180" href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/)[1];
+  const png = Buffer.from(pngB64, 'base64');
+  ok(png.slice(1, 4).toString() === 'PNG' && png.readUInt32BE(16) === 180 && png.readUInt32BE(20) === 180,
+     'apple-touch-icon is 180x180 png');
+  // 四份安装模块的前端脚本 pattern 都匹配图标路径 (否则请求到不了脚本)
+  for (const f of ['Converter.sgmodule', 'Converter.plugin', 'Converter.conf', 'Converter.module']) {
+    has(fs2.readFileSync(__dirname + '/' + f, 'utf8'), 'favicon\\.(ico|svg)', f + ' pattern matches favicon');
+  }
 
 
   // 自定义命名/分类: name=/category= 覆盖产物 meta, 规则集忽略

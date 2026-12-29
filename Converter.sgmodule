@@ -9,7 +9,7 @@
 force-http-engine-hosts = %APPEND% converter.hub, *.converter.hub, converter.local, *.converter.local
 
 [Script]
-Converter: 前端 = type=http-request, pattern=^https?:\/\/converter\.(hub|local)\/($|edit\/|reload), timeout=120, script-path={{{script_url}}}, argument={"notify":"{{{notify}}}"}
+Converter: 前端 = type=http-request, pattern=^https?:\/\/converter\.(hub|local)\/($|edit\/|reload|favicon\.(ico|svg)|apple-touch-icon(-precomposed)?\.png), timeout=120, script-path={{{script_url}}}, argument={"notify":"{{{notify}}}"}
 Converter: 转换 = type=http-request, pattern=^https?:\/\/converter\.(hub|local)\/file\/_start_\/.+, timeout=300, script-path={{{script_url}}}, argument={"notify":"{{{notify}}}"}
 
 [MITM]
