@@ -11,6 +11,7 @@
   'use strict';
 
   var JSON_HELPER = 'https://raw.githubusercontent.com/Qihua1/reka-rules/main/modules/blockAds-json.js';
+  var QX_HELPER = 'https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js';
 
   // ---------- 工具 ----------
   function parseQuery(qs) {
@@ -167,13 +168,38 @@
 
   // ---------- 通用片段解析 ----------
   function parseRuleLine(line) {
-    var parts = line.split(',').map(function (s) { return s.trim(); });
+    line = String(line).trim();
+    var type = (line.split(',')[0] || '').trim().toUpperCase();
+    // 复合规则 AND/OR/NOT,((...),(...)),POLICY: 策略在最后一个逗号后, 原文保留
+    if (type === 'AND' || type === 'OR' || type === 'NOT') {
+      var clean = line.replace(/\s+\/\/[^/]*$/, '');
+      var li = clean.lastIndexOf(',');
+      return { type: type, value: clean.slice(type.length + 1, li), policy: clean.slice(li + 1).trim(),
+        extra: [], raw: clean };
+    }
+    // URL-REGEX,"<正则含逗号>",POLICY
+    var qm = line.match(/^(URL-REGEX|DOMAIN-REGEX)\s*,\s*"((?:\\.|[^"])*)"\s*,\s*(.+)$/i);
+    if (qm) {
+      var rest = qm[3].split(',').map(function (x) { return x.trim(); });
+      return { type: type, value: qm[2], policy: rest[0] || '', extra: rest.slice(1), raw: line };
+    }
+    var parts = line.split(',').map(function (x) { return x.trim(); });
     if (parts.length < 2) return null;
-    var type = parts[0].toUpperCase();
     if (type === 'FINAL' || type === 'MATCH') {
       return { type: 'FINAL', value: '', policy: parts[1] || '', extra: parts.slice(2) };
     }
     return { type: type, value: parts[1], policy: parts[2] || '', extra: parts.slice(3) };
+  }
+  // 策略归一: REJECT-DROP/REJECT-NO-DROP 等在 Loon/QX 无对应, 降为 REJECT/reject
+  function loonPolicy(policy) {
+    if (/^REJECT/i.test(policy)) return 'REJECT';
+    if (policy === 'DIRECT' || policy === 'PROXY') return policy;
+    return null;
+  }
+  function ruleLineWithPolicy(r, policy) {
+    if (r.raw) return r.raw.slice(0, r.raw.lastIndexOf(',') + 1) + policy;
+    return r.type === 'FINAL' ? 'FINAL,' + policy + (r.extra.length ? ',' + r.extra.join(',') : '')
+      : r.type + ',' + r.value + ',' + policy + (r.extra.length ? ',' + r.extra.join(',') : '');
   }
 
   function parseMitmLines(lines, model) {
@@ -207,7 +233,10 @@
     };
     var em = s.argument.match(/^enable=\$\{(\w+)\}(?:&(.*))?$/);
     if (em) { s.enableArg = em[1]; s.argument = em[2] || ''; }
-    if (type === 'http-request' || type === 'http-response' || type === 'cron' ||
+    if (type === 'event') {
+      if ((kv['event-name'] || '') === 'network-changed') { s.kind = 'network-changed'; model.scripts.push(s); }
+      else model.warnings.push('Script event-name 未支持(' + (kv['event-name'] || '') + '): ' + line);
+    } else if (type === 'http-request' || type === 'http-response' || type === 'cron' ||
         type === 'network-changed' || type === 'generic') model.scripts.push(s);
     else model.warnings.push('Script 类型未支持(' + type + '): ' + line);
   }
@@ -227,6 +256,17 @@
           model.args.push({ name: name, kind: /^(true|false)$/i.test(def) ? 'switch' : 'input', default: def, options: [] });
         }
       });
+    }
+    // #!arguments-desc=name:\n可选 a, b  -> select 选项
+    if (parsed.meta['arguments-desc']) {
+      var descRe = /(\w+)\s*[:：]\s*\\n[^\n]*?可选\s*[:：]?\s*([^\\]+)/g, dm;
+      while ((dm = descRe.exec(parsed.meta['arguments-desc']))) {
+        var arg = model.args.filter(function (a) { return a.name === dm[1]; })[0];
+        if (arg) {
+          arg.options = dm[2].split(/[,，]/).map(function (x) { return x.trim(); }).filter(Boolean);
+          if (arg.options.length > 1) arg.kind = 'select';
+        }
+      }
     }
     (sec['General'] || []).forEach(function (l) { if (!isCommentOrEmpty(l)) model.general.push(toInternal(l.trim())); });
     (sec['Rule'] || []).forEach(function (raw) {
@@ -414,7 +454,7 @@
         var br = action.match(/^(?:response|request)\.body\.replace\(\s*\/(.+)\/[a-z]*\s*,\s*"((?:\\.|[^"])*)"\s*\)$/);
         if (br) { model.bodyRewrite.push({ kind: kind, pattern: pattern, jq: '', find: br[1], replace: br[2] }); return; }
         // response.header.set/add/delete("k","v")
-        var hs = action.match(/^(response|request)\.header\.(set|add|delete)\(\s*"([^"]*)"(?:\s*,\s*"((?:\\.|[^"])*)")?\s*\)$/);
+        var hs = action.match(/^(response|request)\.header\.(set|add|delete|replace)\(\s*"([^"]*)"(?:\s*,\s*"((?:\\.|[^"])*)")?\s*\)$/);
         if (hs) {
           model.headerRewrite.push({ kind: hs[1], pattern: pattern,
             action: hs[2] === 'delete' ? 'header-del' : hs[2] === 'add' ? 'header-add' : 'header-replace',
@@ -448,27 +488,54 @@
         if (!um) { model.warnings.push('Script v2 条件无法转换: ' + line); return; }
         var argsPart = v2[3].split(',');
         var withPart = v2[4] || '';
-        var tagM = withPart.match(/tag\s*=\s*"?([\w-]+)"?/);
+        var tagM = withPart.match(/tag\s*=\s*"?([^",]+)"?/);
+        var toM = withPart.match(/timeout\s*=\s*(\d+)/);
         var enableM = v2[2].match(/\$\{(\w+)\}\s*==\s*true/);
         idx++;
         model.scripts.push({
-          name: tagM ? tagM[1] : 'conv' + idx, kind: 'http-' + v2[1], pattern: um[1],
+          name: tagM ? tagM[1].trim() : 'conv' + idx, kind: 'http-' + v2[1], pattern: um[1],
           scriptPath: argsPart[0].trim().replace(/^"|"$/g, ''),
           requiresBody: /requires_body\s*=\s*true/.test(withPart),
           argument: argsPart.slice(1).join(',').trim().replace(/^\{|\}$/g, ''),
-          cronexp: '', timeout: '60', enableArg: enableM ? enableM[1] : ''
+          cronexp: '', timeout: toM ? toM[1] : '60', enableArg: enableM ? enableM[1] : ''
         });
         return;
       }
       var cron = line.match(/^cron\s+"([^"]+)"\s+then\s+script\(([^)]*)\)(?:\s+with\s+(.+))?$/);
       if (cron) {
         idx++;
-        var ctag = (cron[3] || '').match(/tag\s*=\s*"?([\w-]+)"?/);
+        var ctag = (cron[3] || '').match(/tag\s*=\s*"?([^",]+)"?/);
         model.scripts.push({
-          name: ctag ? ctag[1] : 'conv' + idx, kind: 'cron', pattern: '',
+          name: ctag ? ctag[1].trim() : 'conv' + idx, kind: 'cron', pattern: '',
           scriptPath: cron[2].split(',')[0].trim().replace(/^"|"$/g, ''),
           requiresBody: false, argument: cron[2].split(',').slice(1).join(',').trim().replace(/^\{|\}$/g, ''),
           cronexp: cron[1], timeout: '60', enableArg: ''
+        });
+        return;
+      }
+      var evt = line.match(/^(network-changed|generic)\s+then\s+script\(([^)]*)\)(?:\s+with\s+(.+))?$/);
+      if (evt) {
+        idx++;
+        var etag = (evt[3] || '').match(/tag\s*=\s*"?([^",]+)"?/);
+        model.scripts.push({
+          name: etag ? etag[1].trim() : 'conv' + idx, kind: evt[1], pattern: '',
+          scriptPath: evt[2].split(',')[0].trim().replace(/^"|"$/g, ''),
+          requiresBody: false, argument: evt[2].split(',').slice(1).join(',').trim().replace(/^\{|\}$/g, ''),
+          cronexp: '', timeout: '60', enableArg: ''
+        });
+        return;
+      }
+      var oldCron = line.match(/^cron\s+"([^"]+)"\s+(.+)$/);
+      if (oldCron && /script-path=/.test(oldCron[2])) {
+        var ckv = {};
+        oldCron[2].split(/,\s*(?=[\w-]+\s*=)/).forEach(function (pp) {
+          var ii = pp.indexOf('='); if (ii > 0) ckv[pp.slice(0, ii).trim()] = pp.slice(ii + 1).trim();
+        });
+        idx++;
+        model.scripts.push({
+          name: ckv.tag || 'conv' + idx, kind: 'cron', pattern: '',
+          scriptPath: ckv['script-path'] || '', requiresBody: false,
+          argument: ckv.argument || '', cronexp: oldCron[1], timeout: '60', enableArg: ''
         });
         return;
       }
@@ -515,14 +582,32 @@
         return;
       }
       // filter 行: host-suffix, example.com, proxy
-      var fm = line.match(/^(host|host-suffix|host-keyword|ip-cidr|ip6-cidr|geoip|user-agent|final)\s*,\s*(.*)$/i);
+      var fm = line.match(/^(host|host-suffix|host-keyword|host-wildcard|ip-cidr|ip6-cidr|geoip|ip-asn|user-agent|final)\s*,\s*(.*)$/i);
       if (fm && !/\surl\s/.test(line)) {
         var parts = fm[2].split(',').map(function (s) { return s.trim(); });
         var tmap = { 'host': 'DOMAIN', 'host-suffix': 'DOMAIN-SUFFIX', 'host-keyword': 'DOMAIN-KEYWORD',
-          'ip-cidr': 'IP-CIDR', 'ip6-cidr': 'IP-CIDR6', 'geoip': 'GEOIP', 'user-agent': 'USER-AGENT', 'final': 'FINAL' };
+          'host-wildcard': 'DOMAIN-WILDCARD', 'ip-cidr': 'IP-CIDR', 'ip6-cidr': 'IP-CIDR6',
+          'geoip': 'GEOIP', 'ip-asn': 'IP-ASN', 'user-agent': 'USER-AGENT', 'final': 'FINAL' };
         var t = tmap[fm[1].toLowerCase()];
         model.rules.push({ type: t, value: t === 'FINAL' ? '' : (parts[0] || ''),
           policy: (t === 'FINAL' ? parts[0] : parts[1]) || '', extra: [] });
+        return;
+      }
+      // task_local: cron "<expr>" <url>, tag=x / event-network <url>, tag=x / event-interaction <url>, tag=x
+      var tk = line.match(/^(event-network|event-interaction)\s+(\S+?)(?:\s*,\s*(.*))?$/) ||
+        line.match(/^((?:[\d*/,-]+\s+){4}[\d*/,-]+)\s+(\S+?)(?:\s*,\s*(.*))?$/);
+      if (tk && !/\surl\s/.test(line)) {
+        idx++;
+        var ttag = (tk[3] || '').match(/tag\s*=\s*([^,]+)/);
+        var tpath = tk[2].split('#');
+        model.scripts.push({
+          name: ttag ? ttag[1].trim() : 'qx' + idx,
+          kind: tk[1] === 'event-network' ? 'network-changed'
+            : tk[1] === 'event-interaction' ? 'generic' : 'cron',
+          pattern: '', scriptPath: tpath[0], requiresBody: false,
+          argument: tpath.slice(1).join('#'),
+          cronexp: /event/.test(tk[1]) ? '' : tk[1], timeout: '60', enableArg: ''
+        });
         return;
       }
       var m = line.match(/^(\S+)\s+url\s+(.+)$/);
@@ -584,7 +669,13 @@
     var hasProxy = model.rules.some(function (r) { return r.policy === 'PROXY'; });
     if (hasProxy && !defaults.proxy_policy) args.unshift({ name: 'proxy_policy', kind: 'input', default: 'REJECT', options: [] });
     if (args.length) {
-      out.push('#!arguments=' + args.map(function (a) { return a.name + ':' + a.default; }).join(','));
+      out.push('#!arguments=' + args.map(function (a) {
+        if (String(a.default).indexOf(',') >= 0) warnings.push('参数 ' + a.name + ' 默认值含逗号, Surge #!arguments 无法表达');
+        return a.name + ':' + a.default;
+      }).join(','));
+      var descLines = args.filter(function (a) { return a.kind === 'select' && a.options.length > 1; })
+        .map(function (a) { return a.name + ':\\n可选 ' + a.options.join(', '); });
+      if (descLines.length) out.push('#!arguments-desc=' + descLines.join('\\n'));
     }
     out.push('');
     function sub(s) { return fromInternal(s, target, defaults, warnings); }
@@ -597,9 +688,7 @@
       out.push('[Rule]');
       model.rules.forEach(function (r) {
         var policy = r.policy === 'PROXY' ? '{{{proxy_policy}}}' : sub(r.policy);
-        out.push(r.type === 'FINAL'
-          ? 'FINAL,' + policy + (r.extra.length ? ',' + r.extra.join(',') : '')
-          : r.type + ',' + r.value + ',' + policy + (r.extra.length ? ',' + r.extra.join(',') : ''));
+        out.push(ruleLineWithPolicy(r, policy));
       });
       out.push('');
     }
@@ -634,7 +723,7 @@
     }
     model.jsonOps.forEach(function (op) {
       if (op.op === 'mock' || op.op === 'mock_file') {
-        if (!op.enableArg && target === 'surge') {
+        if (!op.enableArg && (target === 'surge' || target === 'shadowrocket')) {
           // Map Local 原生表达: text/base64/file(URL) + status-code + header
           var hdrs = [];
           if (op.mockType === 'json') hdrs.push('Content-Type:application/json');
@@ -668,7 +757,7 @@
     });
     if (bodyLines.length) { out.push('[Body Rewrite]'); out.push.apply(out, bodyLines); out.push(''); }
     if (model.mapLocal.length || mapLocalLines.length) {
-      if (target === 'surge') {
+      if (target === 'surge' || target === 'shadowrocket') {
         out.push('[Map Local]');
         out.push.apply(out, model.mapLocal);
         out.push.apply(out, mapLocalLines);
@@ -689,6 +778,10 @@
         }
         if (s.kind === 'cron') {
           out.push(s.name + ' = type=cron, cronexp="' + s.cronexp + '", timeout=' + (s.timeout || 60) +
+            ', script-path=' + s.scriptPath + (argument ? ', argument=' + sub(argument) : ''));
+        } else if (s.kind === 'network-changed' || s.kind === 'generic') {
+          out.push(s.name + ' = type=' + (s.kind === 'generic' ? 'generic' : 'event, event-name=network-changed') +
+            ', timeout=' + (s.timeout || 60) +
             ', script-path=' + s.scriptPath + (argument ? ', argument=' + sub(argument) : ''));
         } else {
           out.push(s.name + ' = type=' + s.kind + ', pattern=' + s.pattern +
@@ -730,16 +823,20 @@
       });
       out.push('');
     }
-    if (model.general.length) { out.push('[General]'); out.push.apply(out, model.general); out.push(''); }
+    if (model.general.length) {
+      var genLines = model.general.filter(function (l) { return !/^force-http-engine-hosts/.test(l); });
+      if (genLines.length !== model.general.length) warnings.push('force-http-engine-hosts 为 Surge/SR 专用, Loon 已省略');
+      if (genLines.length) { out.push('[General]'); out.push.apply(out, genLines); out.push(''); }
+    }
     if (model.rules.length) {
       out.push('[Rule]');
       var coerced = 0;
       model.rules.forEach(function (r) {
         var policy = r.policy;
         if (policy === '${proxy_policy}') policy = 'PROXY';
-        if (['DIRECT', 'REJECT', 'PROXY'].indexOf(policy) < 0) { policy = 'PROXY'; coerced++; }
-        out.push(r.type === 'FINAL' ? 'FINAL,' + policy
-          : r.type + ',' + r.value + ',' + policy + (r.extra.length ? ',' + r.extra.join(',') : ''));
+        var lp = loonPolicy(policy);
+        if (!lp) { lp = 'PROXY'; coerced++; }
+        out.push(ruleLineWithPolicy(r, lp));
       });
       if (coerced) warnings.push('Loon 插件规则策略只能 DIRECT/REJECT/PROXY, ' + coerced + ' 条已改为 PROXY');
       out.push('');
@@ -765,24 +862,26 @@
           action += ' | response.header.set("' + h.name + '", "' + h.value + '")';
         });
       } else if (op.op === 'replace' || op.op === 'delete') {
-        action = 'response.json.' + op.op + '(' + (op.rawArgs ||
+        action = op.kind + '.json.' + op.op + '(' + (op.rawArgs ||
           ('"' + op.path + '"' + (op.op === 'replace' ? ', ' + op.value : ''))) + ')';
       } else {
-        action = 'response.json.jq(`' + op.expr + '`)';
+        action = op.kind + '.json.jq(`' + op.expr + '`)';
       }
       rewrite.push(op.kind + ' if ' + cond + ' then ' + action);
     });
     model.bodyRewrite.forEach(function (b) {
       if (b.jq) {
-        rewrite.push(b.kind + ' if ${url} ~= /' + b.pattern + '/ then response.json.jq(`' + b.jq + '`)');
+        rewrite.push(b.kind + ' if ${url} ~= /' + b.pattern + '/ then ' + b.kind + '.json.jq(`' + b.jq + '`)');
       } else {
-        rewrite.push(b.kind + ' if ${url} ~= /' + b.pattern + '/ then response.body.replace(/' +
+        rewrite.push(b.kind + ' if ${url} ~= /' + b.pattern + '/ then ' + b.kind + '.body.replace(/' +
           b.find + '/, "' + String(b.replace).replace(/"/g, '\\"') + '")');
       }
     });
     model.headerRewrite.forEach(function (h) {
+      var fn = h.action === 'header-del' ? 'delete' : h.action === 'header-add' ? 'add' : 'set';
       rewrite.push(h.kind + ' if ${url} ~= /' + h.pattern + '/ then ' + h.kind +
-        '.header.replace("' + h.header + '", "' + String(h.value).replace(/"/g, '\\"') + '")');
+        '.header.' + fn + '("' + h.header + '"' +
+        (fn === 'delete' ? '' : ', "' + String(h.value).replace(/"/g, '\\"') + '"') + ')');
     });
     if (rewrite.length) { out.push('[Rewrite]'); out.push.apply(out, rewrite); out.push(''); }
     if (model.scripts.length) {
@@ -790,6 +889,11 @@
       model.scripts.forEach(function (s) {
         if (s.kind === 'cron') {
           out.push('cron "' + s.cronexp + '" then script("' + s.scriptPath + '"' +
+            (s.argument ? ',{' + s.argument + '}' : '') + ') with tag=' + s.name);
+          return;
+        }
+        if (s.kind === 'network-changed' || s.kind === 'generic') {
+          out.push(s.kind + ' then script("' + s.scriptPath + '"' +
             (s.argument ? ',{' + s.argument + '}' : '') + ') with tag=' + s.name);
           return;
         }
@@ -814,59 +918,164 @@
   }
 
   // ---------- 生成: Quantumult X ----------
+  function escRe(str) { return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  // 复合 AND(纯域名条件) + REJECT -> QX rewrite 正则; 不满足返回 null
+  function andToQxRewrite(r) {
+    if (!/^REJECT/i.test(r.policy) || /\bOR\b|\bNOT\b/.test(r.value)) return null;
+    var conds = [], m, re = /\((DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD),([^)]+)\)/g;
+    while ((m = re.exec(r.value))) conds.push({ type: m[1], value: m[2].trim() });
+    if (!conds.length) return null;
+    var rest = r.value.replace(re, '').replace(/[(),\s]/g, '');
+    if (rest) return null;
+    var domain = conds.filter(function (c) { return c.type === 'DOMAIN'; })[0];
+    var suffix = conds.filter(function (c) { return c.type === 'DOMAIN-SUFFIX'; })[0];
+    var keywords = conds.filter(function (c) { return c.type === 'DOMAIN-KEYWORD'; });
+    var host;
+    if (domain) {
+      host = escRe(domain.value);
+      // 其余条件须被该域名静态满足, 否则放弃
+      var okAll = conds.every(function (c) {
+        return c.type === 'DOMAIN' ? c.value === domain.value
+          : c.type === 'DOMAIN-SUFFIX' ? (domain.value === c.value || domain.value.slice(-c.value.length - 1) === '.' + c.value)
+          : domain.value.indexOf(c.value) >= 0;
+      });
+      if (!okAll) return null;
+    } else {
+      host = '[^/]*' + (suffix ? '\\.' + escRe(suffix.value) : '');
+    }
+    var look = keywords.map(function (c) { return '(?=[^/]*' + escRe(c.value) + ')'; }).join('');
+    return '^https?:\\/\\/' + look + host + '(?::\\d+)?\\/';
+  }
   function emitQx(model) {
     var warnings = model.warnings.slice();
     var defaults = argDefaultsMap(model);
-    function sub(s) { return fromInternal(s, 'qx', defaults, warnings); }
-    var out = [];
+    function sub(str) { return fromInternal(str, 'qx', defaults, warnings); }
+    var out = [], extraRewrite = [], taskLines = [];
     out.push('# ' + (model.meta.name || 'Converted Rewrite'));
     if (model.meta.desc) out.push('# ' + model.meta.desc);
     out.push('# 由 Converter 本地转译');
     if (model.mitm.length) out.push('hostname = ' + model.mitm.join(', '));
     out.push('');
+    model.general.forEach(function (l) {
+      if (/^force-http-engine-hosts/.test(l)) warnings.push('force-http-engine-hosts 为 Surge/SR 专用, QX 已省略');
+    });
     if (model.rules.length) {
       out.push('[filter_local]');
       var qm = { 'DOMAIN': 'host', 'DOMAIN-SUFFIX': 'host-suffix', 'DOMAIN-KEYWORD': 'host-keyword',
-        'IP-CIDR': 'ip-cidr', 'IP-CIDR6': 'ip6-cidr', 'GEOIP': 'geoip', 'USER-AGENT': 'user-agent', 'FINAL': 'final' };
+        'DOMAIN-WILDCARD': 'host-wildcard', 'IP-CIDR': 'ip-cidr', 'IP-CIDR6': 'ip6-cidr',
+        'GEOIP': 'geoip', 'IP-ASN': 'ip-asn', 'USER-AGENT': 'user-agent', 'FINAL': 'final' };
       model.rules.forEach(function (r) {
-        var policy = r.policy === 'PROXY' || r.policy === '${proxy_policy}' ? 'proxy' : sub(r.policy).toLowerCase();
-        if (qm[r.type]) out.push(qm[r.type] + (r.value ? ', ' + r.value : '') + ', ' + policy);
-        else warnings.push('QX filter 不支持规则类型 ' + r.type + ': ' + r.value);
+        var policy = r.policy === 'PROXY' || r.policy === '${proxy_policy}' ? 'proxy'
+          : /^REJECT/i.test(r.policy) ? 'reject' : sub(r.policy).toLowerCase();
+        if (qm[r.type]) {
+          out.push(qm[r.type] + (r.value ? ', ' + r.value : '') + ', ' + policy +
+            (r.extra.indexOf('no-resolve') >= 0 ? ', no-resolve' : ''));
+        } else if ((r.type === 'URL-REGEX' || r.type === 'DOMAIN-REGEX') && policy === 'reject') {
+          // QX 无 URL-REGEX filter, REJECT 类转 rewrite reject (需 MITM 命中该域名)
+          extraRewrite.push(r.value.replace(/\\\//g, '/') + ' url reject');
+        } else if (r.type === 'AND') {
+          var pat = andToQxRewrite(r);
+          if (pat) extraRewrite.push(pat + ' url reject');
+          else warnings.push('QX filter 不支持复合规则 AND: ' + r.raw);
+        } else if (r.type === 'OR') {
+          // OR 各分支为单域名条件且 REJECT 时拆成多条 rewrite
+          var branches = [], bm, bre = /\((DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD),([^)]+)\)/g;
+          while ((bm = bre.exec(r.value))) branches.push({ type: bm[1], value: bm[2].trim() });
+          var brest = r.value.replace(bre, '').replace(/[(),\s]/g, '');
+          if (policy === 'reject' && branches.length && !brest) {
+            branches.forEach(function (b) {
+              var host = b.type === 'DOMAIN' ? escRe(b.value)
+                : b.type === 'DOMAIN-SUFFIX' ? '[^/]*\\.' + escRe(b.value)
+                : '[^/]*' + escRe(b.value) + '[^/]*';
+              extraRewrite.push('^https?:\\/\\/' + host + '(?::\\d+)?\\/ url reject');
+            });
+          } else warnings.push('QX filter 不支持复合规则 OR: ' + r.raw);
+        } else {
+          warnings.push('QX filter 不支持规则类型 ' + r.type + ': ' + (r.raw || r.value));
+        }
       });
       out.push('');
-      out.push('[rewrite_local]');
     }
+    var rewriteLines = extraRewrite.slice();
     model.urlRewrite.forEach(function (u) {
-      if (/^reject/.test(u.code)) out.push(u.pattern + ' url ' + u.code);
-      else out.push(u.pattern + ' url ' + u.code + ' ' + sub(u.replacement));
+      if (/^reject/.test(u.code)) rewriteLines.push(u.pattern + ' url ' + u.code);
+      else rewriteLines.push(u.pattern + ' url ' + u.code + ' ' + sub(u.replacement));
     });
+    // JSON 操作 / jq / mock / url_replace -> 配套脚本 (参数走 URL #hash)
+    var gatedWarned = false;
+    function helperLine(pattern, action, cfg, enableArg) {
+      if (enableArg && !gatedWarned) {
+        gatedWarned = true;
+        warnings.push('QX 无开关参数, 带开关的操作/脚本将常开');
+      }
+      rewriteLines.push(pattern + ' url ' + action + ' ' + QX_HELPER +
+        '#' + encodeURIComponent(JSON.stringify(cfg)));
+    }
     model.bodyRewrite.forEach(function (b) {
-      if (b.jq) { warnings.push('QX 无 jq body rewrite, 已省略: ' + b.pattern); return; }
-      out.push(b.pattern + ' url ' + b.kind + '-body ' + b.find + ' ' + b.kind + '-body ' + sub(b.replace));
-    });
-    model.headerRewrite.forEach(function (h) {
-      out.push(h.pattern + ' url ' + h.kind + '-header ' + h.header + ' ' + h.kind + '-header ' + sub(h.value));
-    });
-    model.jsonOps.forEach(function (op) {
-      warnings.push('QX 无对应写法, 已省略: ' + op.pattern + ' (' + op.op + ' ' +
-        (op.path || op.url || op.template || op.expr || '') + ')');
-    });
-    model.scripts.forEach(function (s) {
-      if (s.kind === 'cron') {
-        out.push('# cron 脚本需在 QX [task_local] 添加: ' + s.cronexp + ' ' + s.scriptPath + ', tag=' + s.name);
-        warnings.push('cron 脚本已转为注释, 需手动加到 [task_local]: ' + s.name);
+      if (b.jq) {
+        helperLine(b.pattern, 'script-' + b.kind + '-body', { op: 'jq', expr: '(`' + b.jq + '`)' }, '');
         return;
       }
-      var action = s.echo ? 'script-echo-response'
-        : 'script-' + (s.kind === 'http-response' ? 'response' : 'request') + '-' + (s.requiresBody ? 'body' : 'header');
-      var arg = s.argument ? '#' + sub(s.argument) : '';
-      if (s.enableArg) warnings.push('QX 无开关参数, 脚本 ' + s.name + ' 将常开');
-      out.push(s.pattern + ' url ' + action + ' ' + s.scriptPath + arg);
+      rewriteLines.push(b.pattern + ' url ' + b.kind + '-body ' + b.find + ' ' + b.kind + '-body ' + sub(b.replace));
     });
+    model.headerRewrite.forEach(function (h) {
+      if (h.action === 'header-replace') {
+        rewriteLines.push(h.pattern + ' url ' + h.kind + '-header ' + h.header + ' ' + h.kind + '-header ' + sub(h.value));
+      } else {
+        helperLine(h.pattern, 'script-' + h.kind + '-header',
+          { op: h.action === 'header-del' ? 'header_del' : 'header_add', kind: h.kind, header: h.header, value: sub(h.value) }, '');
+      }
+    });
+    model.jsonOps.forEach(function (op) {
+      var cfg, action;
+      if (op.op === 'mock' || op.op === 'mock_file') {
+        action = 'script-echo-response';
+        cfg = { op: op.op, expr: '(' + (op.rawArgs || '') + ')', headers: op.headers || [] };
+      } else if (op.op === 'url_replace') {
+        action = 'script-request-header';
+        cfg = { op: 'url_replace', expr: '(' + (op.rawArgs || '') + ')', pattern: op.pattern };
+      } else if (op.op === 'jq_file') {
+        action = 'script-' + op.kind + '-body';
+        cfg = { op: 'jq_file', expr: '(' + (op.rawArgs || '') + ')' };
+      } else if (op.op === 'replace' || op.op === 'delete') {
+        action = 'script-' + op.kind + '-body';
+        cfg = { op: 'json_' + op.op, expr: '(' + (op.rawArgs || '') + ')' };
+      } else { // jq
+        action = 'script-' + op.kind + '-body';
+        cfg = { op: 'jq', expr: '(`' + op.expr + '`)' };
+      }
+      helperLine(op.pattern, action, cfg, op.enableArg);
+    });
+    model.scripts.forEach(function (sc) {
+      if (sc.kind === 'cron' || sc.kind === 'network-changed' || sc.kind === 'generic') {
+        var head = sc.kind === 'cron' ? sc.cronexp
+          : sc.kind === 'network-changed' ? 'event-network' : 'event-interaction';
+        taskLines.push(head + ' ' + sc.scriptPath + (sc.argument ? '#' + sub(sc.argument) : '') +
+          ', tag=' + sc.name);
+        return;
+      }
+      var action = sc.echo ? 'script-echo-response'
+        : 'script-' + (sc.kind === 'http-response' ? 'response' : 'request') + '-' + (sc.requiresBody ? 'body' : 'header');
+      var arg = sc.argument ? '#' + sub(sc.argument) : '';
+      if (sc.enableArg && !gatedWarned) {
+        gatedWarned = true;
+        warnings.push('QX 无开关参数, 带开关的操作/脚本将常开');
+      }
+      rewriteLines.push(sc.pattern + ' url ' + action + ' ' + sc.scriptPath + arg);
+    });
+    if (rewriteLines.length) {
+      out.push('[rewrite_local]');
+      out.push.apply(out, rewriteLines);
+      out.push('');
+    }
+    if (taskLines.length) {
+      out.push('[task_local]');
+      out.push.apply(out, taskLines);
+      out.push('');
+    }
     if (model.hosts.length) warnings.push('Host 映射在 QX 重写文件无对应写法, 已省略 ' + model.hosts.length + ' 条');
     if (model.mapLocal.length) warnings.push('Map Local 在 QX 无对应写法, 已省略 ' + model.mapLocal.length + ' 条');
     if (model.panel.length) warnings.push('Panel 仅 Surge 支持, 已省略');
-    out.push('');
     return finish(out, warnings);
   }
 
@@ -908,12 +1117,24 @@
         'DOMAIN': 'DOMAIN', 'HOST': 'DOMAIN',
         'DOMAIN-SUFFIX': 'DOMAIN-SUFFIX', 'HOST-SUFFIX': 'DOMAIN-SUFFIX',
         'DOMAIN-KEYWORD': 'DOMAIN-KEYWORD', 'HOST-KEYWORD': 'DOMAIN-KEYWORD',
+        'DOMAIN-WILDCARD': 'DOMAIN-WILDCARD', 'HOST-WILDCARD': 'DOMAIN-WILDCARD',
         'IP-CIDR': 'IP-CIDR', 'IP6-CIDR': 'IP-CIDR6', 'IP-CIDR6': 'IP-CIDR6',
-        'GEOIP': 'GEOIP', 'USER-AGENT': 'USER-AGENT', 'FINAL': 'FINAL', 'MATCH': 'FINAL'
+        'GEOIP': 'GEOIP', 'IP-ASN': 'IP-ASN', 'USER-AGENT': 'USER-AGENT',
+        'SRC-IP': 'SRC-IP', 'SRC-IP-CIDR': 'SRC-IP-CIDR',
+        'DEST-PORT': 'DEST-PORT', 'DST-PORT': 'DEST-PORT',
+        'PROCESS-NAME': 'PROCESS-NAME', 'RULE-SET': 'RULE-SET',
+        'FINAL': 'FINAL', 'MATCH': 'FINAL'
       };
-      if (map[t]) {
-        var extra = parts.slice(2).filter(function (p) { return p === 'no-resolve'; });
+      if (t === 'AND' || t === 'OR' || t === 'NOT' || t === 'URL-REGEX' || t === 'DOMAIN-REGEX') {
+        var rr = parseRuleLine(line);
+        rules.push({ type: t, value: rr.value, extra: rr.extra, raw: rr.raw, policy: rr.policy });
+      } else if (map[t]) {
+        var extra = parts.slice(2).filter(function (x) { return x === 'no-resolve'; });
         rules.push({ type: map[t], value: map[t] === 'FINAL' ? '' : (parts[1] || ''), extra: extra });
+      } else if (/^\+\.[a-z0-9.-]+\.[a-z]{2,}$/i.test(line)) { // Clash +.example.com
+        rules.push({ type: 'DOMAIN-SUFFIX', value: line.slice(2), extra: [] });
+      } else if (/^[a-z0-9.*-]+\.[a-z]{2,}$/i.test(line) && line.indexOf('*') >= 0) {
+        rules.push({ type: 'DOMAIN-WILDCARD', value: line, extra: [] });
       } else if (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(line)) {
         rules.push({ type: 'DOMAIN-SUFFIX', value: line.replace(/^\./, ''), extra: [] });
       } else {
@@ -923,19 +1144,25 @@
     return { rules: rules, warnings: warnings };
   }
 
-  function emitRuleSet(rules, target, policy) {
+  function emitRuleSet(rules, target, policy, warnings) {
     policy = policy || 'PROXY';
     var lines = [];
     rules.forEach(function (r) {
       if (target === 'qx') {
         var qm = { 'DOMAIN': 'host', 'DOMAIN-SUFFIX': 'host-suffix', 'DOMAIN-KEYWORD': 'host-keyword',
-          'IP-CIDR': 'ip-cidr', 'IP-CIDR6': 'ip6-cidr', 'GEOIP': 'geoip', 'USER-AGENT': 'user-agent', 'FINAL': 'final' };
-        lines.push(qm[r.type] + (r.value ? ', ' + r.value : '') + ', ' + policy.toLowerCase());
+          'DOMAIN-WILDCARD': 'host-wildcard', 'IP-CIDR': 'ip-cidr', 'IP-CIDR6': 'ip6-cidr',
+          'GEOIP': 'geoip', 'IP-ASN': 'ip-asn', 'USER-AGENT': 'user-agent', 'FINAL': 'final' };
+        if (qm[r.type]) {
+          lines.push(qm[r.type] + (r.value ? ', ' + r.value : '') + ', ' + policy.toLowerCase() +
+            (r.extra.indexOf('no-resolve') >= 0 ? ', no-resolve' : ''));
+        } else if (warnings) warnings.push('QX filter 不支持规则类型 ' + r.type + ': ' + (r.raw || r.value));
       } else if (target === 'clash') {
+        if (r.raw) { lines.push('  - ' + r.raw); return; }
         lines.push('  - ' + (r.type === 'FINAL' ? 'MATCH' : r.type) + (r.value ? ',' + r.value : '') + ',' + policy +
           (r.extra.length ? ',' + r.extra.join(',') : ''));
       } else { // surge / loon / shadowrocket 集内格式相同, 不带策略
         if (r.type === 'FINAL') return;
+        if (r.raw) { lines.push(r.raw.slice(0, r.raw.lastIndexOf(','))); return; }
         lines.push(r.type + ',' + r.value + (r.extra.length ? ',' + r.extra.join(',') : ''));
       }
     });
@@ -945,7 +1172,8 @@
 
   function convertRuleSet(text, target, policy) {
     var p = parseRuleSet(text);
-    return { text: emitRuleSet(p.rules, target || 'surge', policy), warnings: p.warnings, count: p.rules.length };
+    var warnings = p.warnings.slice();
+    return { text: emitRuleSet(p.rules, target || 'surge', policy, warnings), warnings: warnings, count: p.rules.length };
   }
 
   // ---------- 入口分发 ----------
@@ -1017,6 +1245,16 @@
 '#toast{position:fixed;left:50%;bottom:calc(28px + env(safe-area-inset-bottom));transform:translate(-50%,16px);background:var(--toast-bg);color:var(--toast-text);font-size:14px;font-weight:500;padding:11px 20px;border-radius:999px;opacity:0;pointer-events:none;transition:opacity .25s,transform .25s;box-shadow:0 8px 28px rgba(0,0,0,.22);z-index:9}',
 '#toast.show{opacity:1;transform:translate(-50%,0)}',
 '.hidden{display:none}',
+'#previewBtn{flex:1;background:var(--fill);color:var(--accent)}',
+'.preview{margin-top:16px;border:1px solid var(--line);border-radius:14px;overflow:hidden}',
+'.preview-head{display:flex;align-items:center;gap:8px;padding:11px 14px;background:var(--fill);font-size:12.5px;color:var(--muted)}',
+'.preview-head b{color:var(--text);font-weight:600}',
+'.preview-head .sp{flex:1}',
+'.preview-head button{border:0;background:transparent;color:var(--accent);font-size:12.5px;font-weight:600;cursor:pointer;font-family:inherit;padding:2px 0}',
+'.preview pre{margin:0;padding:14px;max-height:420px;overflow:auto;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:11.5px;line-height:1.6;white-space:pre-wrap;word-break:break-all;color:var(--text);-webkit-overflow-scrolling:touch}',
+'.preview .warn{color:#d70015;background:rgba(215,0,21,.08);border-radius:4px}',
+'@media(prefers-color-scheme:dark){.preview .warn{color:#ff6961;background:rgba(255,105,97,.12)}}',
+'.preview .err{color:#d70015}',
 '</style></head><body><div class="wrap">',
 '<p class="eyebrow">CONVERTER</p>',
 '<h1>本地互转器</h1>',
@@ -1044,7 +1282,8 @@
 '<div class="field"><input id="policy" placeholder="PROXY" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>',
 '<label>生成链接</label>',
 '<div class="out" id="out">填入源链接后自动生成</div>',
-'<div class="btns"><button id="copy" disabled>复制链接</button><button id="import" disabled>导入 Surge</button></div>',
+'<div class="btns"><button id="previewBtn" disabled>预览</button><button id="copy" disabled>复制链接</button><button id="import" disabled>导入 Surge</button></div>',
+'<div class="preview hidden" id="preview"><div class="preview-head"><b>转换预览</b><span id="previewStats"></span><span class="sp"></span><button id="previewToggle">折叠</button></div><pre id="previewBody"></pre></div>',
 '<div class="tip" id="tip"></div>',
 '</div>',
 '<p class="foot">转换不了的行会以「Converter 警告」注释附在产物末尾，不会静默丢失。</p>',
@@ -1066,7 +1305,8 @@
 'var link=src?("http://converter.hub/file/_start_/"+src+"/_end_/"+name+q):"";',
 'var out=$("out");out.textContent=link||"填入源链接后自动生成";out.className="out"+(link?" ready":"");',
 '$("tip").textContent=link?TIPS[target]:"";',
-'$("copy").disabled=!link;$("import").disabled=!link;',
+'$("copy").disabled=!link;$("import").disabled=!link;$("previewBtn").disabled=!link;',
+'if(link!==window.__lastLink){window.__lastLink=link;var pv=$("preview");pv.className="preview hidden";$("previewBody").innerHTML="";$("previewStats").textContent="";$("previewToggle").textContent="折叠";}',
 '$("import").textContent="导入 "+NAMES[target];',
 '$("import").style.display=target==="clash"?"none":"";',
 '$("clear").className="clear"+(src?" show":"");',
@@ -1104,6 +1344,29 @@
 'else if(target==="qx"){var key=type==="rule-set"?"filter_remote":"rewrite_remote";',
 'var res={};res[key]=[l+", tag=Converter"];',
 'location.href="quantumult-x:///add-resource?remote-resource="+encodeURIComponent(JSON.stringify(res));}};',
+'function escHtml(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}',
+'var previewOpen=false;',
+'$("previewToggle").onclick=function(){previewOpen=!previewOpen;',
+'$("previewBody").style.display=previewOpen?"":"none";',
+'$("previewToggle").textContent=previewOpen?"折叠":"展开";};',
+'$("previewBtn").onclick=function(){var l=gen();if(!l)return;',
+'var pv=$("preview"),body=$("previewBody"),stats=$("previewStats");',
+'pv.className="preview";previewOpen=true;body.style.display="";$("previewToggle").textContent="折叠";',
+'body.innerHTML="";stats.textContent="加载中…";$("previewBtn").disabled=true;',
+'fetch(l).then(function(r){return r.text().then(function(t){return{status:r.status,text:t};});})',
+'.then(function(res){$("previewBtn").disabled=false;',
+'var lines=res.text.replace(/\\n$/,"").split("\\n");',
+'var wm=res.text.match(/Converter 警告 \\((\\d+) 条\\)/);',
+'var warnCount=wm?parseInt(wm[1],10):0;',
+'stats.textContent="HTTP "+res.status+" · "+lines.length+" 行"+(warnCount?" · "+warnCount+" 条警告":" · 无警告");',
+'var cap=5000,shown=lines.slice(0,cap),inWarn=false;',
+'body.innerHTML=shown.map(function(line){',
+'if(line.indexOf("Converter 警告")>=0)inWarn=true;',
+'var cls=inWarn?"warn":"";',
+'return cls?"<span class=\\"warn\\">"+escHtml(line)+"</span>":escHtml(line);}).join("\\n")',
+'+(lines.length>cap?"\\n… 已截断，仅显示前 "+cap+" 行":"");})',
+'.catch(function(e){$("previewBtn").disabled=false;stats.textContent="";',
+'body.innerHTML="<span class=\\"err\\">预览加载失败："+escHtml(String(e&&e.message||e))+"</span>";});};',
 'gen();</script></body></html>'
   ].join('\n');
 

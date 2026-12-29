@@ -85,7 +85,8 @@ has(r.text, 'hostname = api.example.com', 'loon->qx hostname');
 has(r.text, 'url reject', 'loon->qx reject');
 has(r.text, '[filter_local]', 'loon->qx filter');
 has(r.text, 'host, bsbsb.top, proxy', 'loon->qx rule');
-ok(r.warnings.some(w => w.includes('QX 无对应写法')), 'loon->qx json warning');
+has(r.text, 'json-helper.js#', 'loon->qx json ops via helper');
+has(r.text, 'script-response-body', 'loon->qx json script action');
 r = c.convert(LOON, { type: 'module', target: 'shadowrocket' });
 has(r.text, '[URL Rewrite]', 'loon->sr url rewrite');
 has(r.text, '{{{proxy_policy}}}', 'loon->sr placeholder');
@@ -214,6 +215,131 @@ has(c.INDEX_HTML, 'surge:///install-module?url=', 'frontend surge import');
 const p = c.parseConverterUrl('http://converter.hub/file/_start_/https://example.com/a.plugin/_end_/a.sgmodule?type=module&target=loon');
 ok(p && p.src === 'https://example.com/a.plugin' && p.params.target === 'loon', 'parse converter url');
 
+
+// ---- 遗漏转换补齐审计样本 ----
+// QX: URL-REGEX/AND 复合 REJECT -> rewrite; DEST-PORT 真不支持
+const LOON_RULES = `#!name=规则样本
+[Rule]
+URL-REGEX,"^https:\\/\\/a\\.example\\.com\\/ads$",REJECT-DROP
+AND,((DOMAIN-KEYWORD,-ad-),(DOMAIN-SUFFIX,example.com)),REJECT
+AND,((DOMAIN,api.example.com),(DOMAIN-KEYWORD,api)),REJECT
+OR,((DOMAIN-SUFFIX,ads1.com),(DOMAIN-KEYWORD,tracker)),REJECT
+DEST-PORT,4480,REJECT-NO-DROP
+IP-ASN,13335,PROXY
+DOMAIN-WILDCARD,ad*.example.com,REJECT
+[Mitm]
+hostname = *.example.com
+`;
+r = c.convert(LOON_RULES, { target: 'qx' });
+has(r.text, '^https://a\\.example\\.com/ads$ url reject', 'qx url-regex rule -> rewrite');
+has(r.text, '(?=[^/]*-ad-)[^/]*\\.example\\.com', 'qx AND keyword+suffix -> rewrite');
+has(r.text, 'api\\.example\\.com(?::\\d+)?\\/ url reject', 'qx AND domain -> rewrite');
+has(r.text, 'ads1\\.com', 'qx OR branch 1');
+has(r.text, 'ip-asn, 13335, proxy', 'qx ip-asn filter');
+has(r.text, 'host-wildcard, ad*.example.com, reject', 'qx host-wildcard filter');
+ok(r.warnings.length === 1 && r.warnings[0].includes('DEST-PORT'), 'qx only dest-port warning: ' + r.warnings.join(';'));
+// 复合规则往返不损坏 (Loon 策略归一)
+r = c.convert(LOON_RULES, { target: 'loon' });
+has(r.text, 'AND,((DOMAIN-KEYWORD,-ad-),(DOMAIN-SUFFIX,example.com)),REJECT', 'loon AND roundtrip intact');
+has(r.text, 'DEST-PORT,4480,REJECT', 'loon REJECT-NO-DROP -> REJECT');
+ok(r.warnings.length === 0, 'loon rules zero warnings');
+r = c.convert(LOON_RULES, { target: 'surge' });
+has(r.text, 'URL-REGEX,"^https:\\/\\/a\\.example\\.com\\/ads$",REJECT-DROP', 'surge url-regex raw kept');
+
+// QX jsonOps 全走配套脚本
+const LOON_JSON = `#!name=json样本
+[Rewrite]
+response if \${url} ~= /^https:\\/\\/a\\.example\\.com\\/splash/ then response.body.mock("json", \`{"code":0}\`, 200)
+response if \${url} ~= /^https:\\/\\/b\\.example\\.com\\/feed/ then response.json.delete(["ads"])
+response if \${url} ~= /^https:\\/\\/c\\.example\\.com\\/tab/ then response.json.jq_file("https://example.com/tab.jq")
+request if \${url} ~= /^https:\\/\\/d\\.example\\.com\\/(.*)/ then url.replace("https://d.example.com/\${urlMatch.1}x")
+response if \${url} ~= /^https:\\/\\/e\\.example\\.com\\/h/ then response.header.delete("X-Ad")
+[Mitm]
+hostname = *.example.com
+`;
+r = c.convert(LOON_JSON, { target: 'qx' });
+ok(r.warnings.length === 0, 'loon json -> qx zero warnings: ' + r.warnings.join(';'));
+has(r.text, 'url script-echo-response https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js#', 'qx mock echo helper');
+has(r.text, 'url script-response-body https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js#', 'qx json_delete helper');
+has(r.text, 'url script-request-header https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js#', 'qx url_replace helper');
+has(r.text, 'url script-response-header https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js#', 'qx header_del helper');
+// helper 参数可解码
+const hashArg = r.text.split('\n').filter(l => l.includes('script-echo-response'))[0].match(/json-helper\.js#(\S+)/)[1];
+ok(JSON.parse(decodeURIComponent(hashArg)).op === 'mock', 'qx helper hash arg decodes');
+
+// cron/network-changed/generic 四向
+const LOON_EVT = `#!name=事件样本
+[Script]
+cron "0 8 * * *" then script("https://example.com/cron.js") with tag=每日签到
+network-changed then script("https://example.com/net.js") with tag=net
+generic then script("https://example.com/gen.js") with tag=gen
+[Mitm]
+hostname = example.com
+`;
+r = c.convert(LOON_EVT, { target: 'surge' });
+has(r.text, 'type=cron, cronexp="0 8 * * *"', 'evt loon->surge cron');
+has(r.text, 'type=event, event-name=network-changed', 'evt loon->surge network-changed');
+has(r.text, 'type=generic', 'evt loon->surge generic');
+has(r.text, '每日签到 = type=cron', 'evt chinese tag kept');
+r = c.convert(r.text, { target: 'loon' });
+has(r.text, 'network-changed then script(', 'evt surge->loon network-changed');
+has(r.text, 'generic then script(', 'evt surge->loon generic');
+r = c.convert(LOON_EVT, { target: 'qx' });
+has(r.text, '[task_local]', 'evt loon->qx task_local');
+has(r.text, '0 8 * * * https://example.com/cron.js, tag=每日签到', 'evt loon->qx cron task');
+has(r.text, 'event-network https://example.com/net.js, tag=net', 'evt loon->qx event-network');
+has(r.text, 'event-interaction https://example.com/gen.js, tag=gen', 'evt loon->qx event-interaction');
+ok(r.warnings.length === 0, 'evt loon->qx zero warnings');
+r = c.convert(r.text, { target: 'surge', source: 'qx' });
+has(r.text, 'type=event, event-name=network-changed', 'evt qx task -> surge event');
+has(r.text, 'type=cron, cronexp="0 8 * * *"', 'evt qx task -> surge cron');
+
+// argument select 选项往返 (arguments-desc)
+const LOON_SEL = `#!name=选择样本
+[Argument]
+mode = select,fast,slow,tag=模式
+[Rule]
+DOMAIN,example.com,DIRECT
+`;
+r = c.convert(LOON_SEL, { target: 'surge' });
+has(r.text, '#!arguments-desc=mode:\\n可选 fast, slow', 'select options -> arguments-desc');
+r = c.convert(r.text, { target: 'loon' });
+has(r.text, 'mode = select,fast,slow,tag=mode', 'arguments-desc -> select options');
+
+// Header Rewrite del/add 不再降为 replace
+const SURGE_HDR = `#!name=头样本
+[Header Rewrite]
+http-response ^https://a\\.example\\.com/ header-del X-Ad
+http-request ^https://b\\.example\\.com/ header-add X-Tag hello
+[MITM]
+hostname = %APPEND% *.example.com
+`;
+r = c.convert(SURGE_HDR, { target: 'loon' });
+has(r.text, 'response.header.delete("X-Ad")', 'header-del -> loon delete');
+has(r.text, 'request.header.add("X-Tag", "hello")', 'header-add -> loon add');
+r = c.convert(r.text, { target: 'surge' });
+has(r.text, 'header-del X-Ad', 'loon header delete -> surge header-del');
+
+// 规则集新类型
+const RULES2 = 'DOMAIN-WILDCARD,ad*.example.com\nIP-ASN,13335\nDEST-PORT,443\n+.suffix.com\n*.wild.com\nAND,((DOMAIN-KEYWORD,ad),(DOMAIN-SUFFIX,example.com)),REJECT\n';
+r = c.convert(RULES2, { type: 'rule-set', target: 'qx', policy: 'reject' });
+has(r.text, 'host-wildcard, ad*.example.com, reject', 'ruleset qx wildcard');
+has(r.text, 'ip-asn, 13335, reject', 'ruleset qx ip-asn');
+has(r.text, 'host-suffix, suffix.com, reject', 'ruleset clash +. shorthand');
+ok(r.warnings.some(w => w.includes('DEST-PORT')), 'ruleset qx dest-port warning');
+r = c.convert(RULES2, { type: 'rule-set', target: 'clash', policy: 'REJECT' });
+has(r.text, '- DEST-PORT,443,REJECT', 'ruleset clash dest-port');
+has(r.text, '- AND,((DOMAIN-KEYWORD,ad),(DOMAIN-SUFFIX,example.com)),REJECT', 'ruleset clash AND raw');
+r = c.convert(RULES2, { type: 'rule-set', target: 'surge' });
+has(r.text, 'AND,((DOMAIN-KEYWORD,ad),(DOMAIN-SUFFIX,example.com))', 'ruleset surge AND no policy');
+
+// 前端预览
+has(c.INDEX_HTML, 'id="previewBtn"', 'frontend preview button');
+has(c.INDEX_HTML, 'id="previewBody"', 'frontend preview body');
+has(c.INDEX_HTML, 'fetch(l)', 'frontend preview fetch');
+has(c.INDEX_HTML, 'Converter 警告', 'frontend preview warning count');
+has(c.INDEX_HTML, 'previewToggle', 'frontend preview collapse');
+
 // 各平台脚本环境模拟 (vm 加载 converter.js, 无 module 时自动跑 main)
 const fs = require('fs');
 const vm = require('vm');
@@ -262,6 +388,35 @@ function runPlatform(globals) {
     $request: { url: 'http://converter.hub/' }
   });
   ok(arg.status === 'HTTP/1.1 200 OK' && arg.headers['Content-Type'].includes('text/html'), 'qx env index');
+  // json-helper QX 环境: hash 参数 + echo mock / json_delete / header_del
+  const HELPER = fs.readFileSync(__dirname + '/json-helper.js', 'utf8');
+  function runHelper(globals) {
+    return new Promise(resolve => {
+      const sandbox = Object.assign({ console, setTimeout }, globals);
+      sandbox.$done = a => resolve(a);
+      vm.createContext(sandbox);
+      vm.runInContext(HELPER, sandbox);
+    });
+  }
+  const hashCfg = cfg => 'https://x/json-helper.js#' + encodeURIComponent(JSON.stringify(cfg));
+  arg = await runHelper({
+    $task: { fetch: () => Promise.resolve({ body: '' }) },
+    $environment: { sourcePath: hashCfg({ op: 'mock', expr: '("json", `{"code":0}`, 200)' }) },
+    $request: { url: 'https://a.example.com/' }
+  });
+  ok(arg.status === 'HTTP/1.1 200 OK' && arg.body === '{"code":0}', 'helper qx mock echo');
+  arg = await runHelper({
+    $task: { fetch: () => Promise.resolve({ body: '' }) },
+    $environment: { sourcePath: hashCfg({ op: 'json_delete', expr: '(["ads","data.banner"])' }) },
+    $response: { body: JSON.stringify({ ads: 1, data: { banner: 2, keep: 3 } }) }
+  });
+  ok(arg.body === '{"data":{"keep":3}}', 'helper qx json_delete');
+  arg = await runHelper({
+    $task: { fetch: () => Promise.resolve({ body: '' }) },
+    $environment: { sourcePath: hashCfg({ op: 'header_del', kind: 'response', header: 'X-Ad' }) },
+    $response: { headers: { 'X-Ad': '1', 'Content-Type': 'application/json' } }
+  });
+  ok(!('X-Ad' in arg.headers) && arg.headers['Content-Type'], 'helper qx header_del');
   // 未知路径 404 不放行
   arg = await runPlatform({
     $request: { url: 'http://converter.hub/nope' },
