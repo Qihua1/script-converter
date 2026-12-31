@@ -10,6 +10,7 @@
 | Loon | https://raw.githubusercontent.com/Qihua1/script-converter/main/Converter.plugin |
 | Quantumult X | https://raw.githubusercontent.com/Qihua1/script-converter/main/Converter.conf |
 | Shadowrocket | https://raw.githubusercontent.com/Qihua1/script-converter/main/Converter.module |
+| Pipe | https://raw.githubusercontent.com/Qihua1/script-converter/main/Converter.pmod |
 
 ## 使用
 
