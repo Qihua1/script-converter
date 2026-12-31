@@ -650,5 +650,45 @@ function runPlatform(globals) {
   r = c.convert('# > 流媒体\nDOMAIN-SUFFIX,bigo.tv\n', { type: 'rule-set', target: 'surge' });
   has(r.text, '# > 流媒体\nDOMAIN-SUFFIX,bigo.tv', 'comments ruleset -> surge');
 
+
+  // Pipe 目标: Loon -> .pmod (settings/when/url_rewrite/jsonOps->jq/PROXY->policy)
+  const LOON_PIPE = '#!name=Pipe样本\n[Argument]\nhide = switch,true,tag=隐藏\n[Rule]\nDOMAIN-SUFFIX,ad.example.com,REJECT\nDOMAIN,bsbsb.top,PROXY\n[Rewrite]\n^https://duckduckgo\\.com/\\?q=yd\\+([^&]+).+ http://dict.youdao.com/search?q=$1 302\nresponse if ${hide} == true && ${url} ~= /^https:\\/\\/api\\.example\\.com\\/feed/ then response.json.delete(["data.ads"])\n[Mitm]\nhostname = duckduckgo.com, api.example.com\n';
+  r = c.convert(LOON_PIPE, { type: 'module', target: 'pipe', source: 'loon' });
+  has(r.text, 'export const meta =', 'pipe meta export');
+  has(r.text, '"name": "Pipe样本"', 'pipe meta name');
+  has(r.text, '"key": "hide"', 'pipe setting switch');
+  has(r.text, '"type": "policy"', 'pipe proxy_policy setting');
+  has(r.text, 'DOMAIN,bsbsb.top,{{proxy_policy}}', 'pipe PROXY placeholder');
+  has(r.text, '"type": "302"', 'pipe url_rewrite 302');
+  has(r.text, '"when": "hide"', 'pipe gated when');
+  has(r.text, 'del(.data.ads)', 'pipe json delete -> jq');
+  has(r.text, '"decrypt": [', 'pipe decrypt');
+  has(r.text, '"permissions": [', 'pipe permissions');
+  ok(r.warnings.length === 0, 'pipe loon no warnings: ' + r.warnings.join(';'));
+  // Pipe 源识别 + 回转 Surge
+  ok(c.detectFormat(r.text, 'x.pmod') === 'pipe', 'detect pipe by ext');
+  ok(c.detectFormat(r.text, '') === 'pipe', 'detect pipe by content');
+  const back = c.convert(r.text, { type: 'module', target: 'surge', source: 'auto', src: 'https://example.com/x.pmod' });
+  has(back.text, '#!name=Pipe样本', 'pipe -> surge name');
+  has(back.text, 'DOMAIN-SUFFIX,ad.example.com,REJECT', 'pipe -> surge rule');
+  has(back.text, 'hostname = %APPEND% duckduckgo.com, api.example.com', 'pipe -> surge mitm');
+  // QX Q-Search 式 -> Pipe
+  const QX_PIPE = 'hostname = duckduckgo.com\n^https:\\/\\/duckduckgo.com\\/\\?q=gh\\+([^&]+).+ url 302 https://github.com/search?q=$1\n';
+  r = c.convert(QX_PIPE, { type: 'module', target: 'pipe', source: 'qx', name: 'Safari超级搜索' });
+  has(r.text, '"name": "Safari超级搜索"', 'pipe qx name override');
+  has(r.text, 'https://github.com/search?q=$1', 'pipe qx 302 replacement');
+  // 远程脚本 -> 警告不静默
+  const SURGE_PIPE = '#!name=S\n[Script]\nx = type=http-response, pattern=^https://a\\.com/, script-path=https://example.com/x.js, requires-body=true\n[MITM]\nhostname = %APPEND% a.com\n';
+  r = c.convert(SURGE_PIPE, { type: 'module', target: 'pipe' });
+  ok(r.warnings.some(w => w.includes('不能运行远程脚本')), 'pipe script warning');
+  has(r.text, '// --- Converter 警告', 'pipe warnings as // comments');
+  // 规则集 -> Pipe JSON 数组
+  r = c.convert('# > 流媒体\nDOMAIN-SUFFIX,bigo.tv\nDOMAIN-KEYWORD,bigo\n', { type: 'rule-set', target: 'pipe', policy: '美国节点' });
+  const arr = JSON.parse(r.text);
+  ok(arr[0] === '# > 流媒体' && arr[1] === 'DOMAIN-SUFFIX,bigo.tv,美国节点' && arr[2] === 'DOMAIN-KEYWORD,bigo,美国节点', 'ruleset -> pipe json array');
+  // 前端 Pipe 卡片
+  has(c.INDEX_HTML, 'data-v="pipe"', 'index pipe target card');
+  has(c.INDEX_HTML, '.pmod', 'index pipe ext');
+
   console.log('\n全部 ' + n + ' 项断言通过');
 })().catch(e => { console.error(e); process.exit(1); });

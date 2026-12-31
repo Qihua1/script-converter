@@ -1,16 +1,16 @@
 // Converter - 本地脚本版模块/规则集互转器 (Surge 内运行)
 // 拦截 http://converter.hub/ 网页界面; /file/_start_/<源URL>/_end_/<文件名>?type=&target=&source=&policy=
 // 拉取源文件实时转换后返回, 全程在手机上完成, 随上游更新。
-// 模块互转: Surge(.sgmodule) / Loon(.plugin) / Quantumult X(rewrite) / Shadowrocket(.module)
+// 模块互转: Surge(.sgmodule) / Loon(.plugin) / Quantumult X(rewrite) / Shadowrocket(.module) / Pipe(.pmod)
 // 规则集互转: Surge / Loon / QX / Clash
-// type: module(默认) | surge-module | loon-plugin | qx-rewrite | shadowrocket-module | rule-set
-// target: surge(默认) | loon | qx | shadowrocket | clash(仅规则集)
-// source: auto(默认自动识别) | surge | loon | qx | shadowrocket
+// type: module(默认) | surge-module | loon-plugin | qx-rewrite | shadowrocket-module | pipe-module | rule-set
+// target: surge(默认) | loon | qx | shadowrocket | pipe | clash(仅规则集)
+// source: auto(默认自动识别) | surge | loon | qx | shadowrocket | pipe
 // 只借鉴 Script Hub 的拦截/链接机制, 转换逻辑为独立实现。
 (function () {
   'use strict';
 
-  var VERSION = '2026-12-29.7';
+  var VERSION = '2027-01-01.1';
   var JSON_HELPER = 'https://raw.githubusercontent.com/Qihua1/reka-rules/main/modules/blockAds-json.js';
   var QX_HELPER = 'https://raw.githubusercontent.com/Qihua1/script-converter/main/json-helper.js';
 
@@ -108,6 +108,7 @@
         return '';
       });
     }
+    if (target === 'pipe') return s.replace(/\$\{(\w+)\}/g, '{{$1}}');
     return s; // loon 原生 ${name}
   }
 
@@ -210,6 +211,8 @@
     if (/\.plugin$/.test(fn)) return 'loon';
     if (/\.sgmodule$/.test(fn)) return 'surge';
     if (/\.module$/.test(fn)) return 'shadowrocket';
+    if (/\.pmod$/.test(fn)) return 'pipe';
+    if (/export\s+const\s+(meta|layer|handlers)\b/.test(text)) return 'pipe';
     if (/^\[Argument\]/m.test(text) || /^\[Mitm\]/m.test(text) ||
         /^(request|response)\s+if\s+/m.test(text) || /^cron\s+"/m.test(text)) return 'loon';
     if (/^\S+\s+url\s+(reject|302|307|script-|request-|response-)/m.test(text) ||
@@ -804,10 +807,116 @@
     return model;
   }
 
+
+  // ---------- Pipe (.pmod) 解析 ----------
+  // meta/layer 为声明式对象, 用括号配平提取后宽松 JSON 解析 (不 eval);
+  // handlers 为代码, 无法转译, 以警告列出
+  function extractExportObject(text, name) {
+    var re = new RegExp('export\\s+const\\s+' + name + '\\s*=\\s*\\{');
+    var m = re.exec(text);
+    if (!m) return null;
+    var start = m.index + m[0].length - 1, depth = 0, quote = null;
+    for (var i = start; i < text.length; i++) {
+      var ch = text[i];
+      if (quote) {
+        if (ch === '\\') i++;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+      if (ch === '{') depth++;
+      if (ch === '}') { depth--; if (depth === 0) return text.slice(start, i + 1); }
+    }
+    return null;
+  }
+  function parseJsObject(src) {
+    if (!src) return null;
+    try { return JSON.parse(src); } catch (e) {}
+    var s = src
+      .replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, '$1"$2":')
+      .replace(/,\s*([}\]])/g, '$1');
+    try { return JSON.parse(s); } catch (e) { return null; }
+  }
+  function parsePipe(text) {
+    var model = emptyModel();
+    var meta = parseJsObject(extractExportObject(text, 'meta')) || {};
+    var layer = parseJsObject(extractExportObject(text, 'layer')) || {};
+    model.meta.name = meta.name || '';
+    model.meta.desc = meta.desc || '';
+    (meta.settings || []).forEach(function (s) {
+      if (!s || !s.key) return;
+      var kind = s.type === 'switch' ? 'switch' : s.type === 'select' ? 'select' : 'input';
+      model.args.push({ name: s.key, kind: kind,
+        default: s.default === undefined ? '' : String(s.default),
+        options: s.options || [] });
+    });
+    function cm(obj) { return obj && obj.note ? ['# ' + obj.note] : []; }
+    (layer.rules || []).forEach(function (entry) {
+      var line = typeof entry === 'string' ? entry : entry.rule;
+      if (!line) return;
+      if (/^#/.test(line.trim())) { model.orphanComments.push(line.trim()); return; }
+      var r = parseRuleLine(toInternal(line.trim()));
+      if (r) {
+        r.comment = cm(entry);
+        if (entry.when) r.enableArg = entry.when;
+        model.rules.push(r);
+      } else model.warnings.push('Pipe Rule 未识别: ' + line);
+    });
+    var http = layer.http || {};
+    (http.url_rewrite || []).forEach(function (u) {
+      if (u.type === 'reject') {
+        model.urlRewrite.push({ pattern: u.pattern, replacement: '-', code: 'reject',
+          enableArg: u.when || '', comment: cm(u) });
+      } else {
+        model.urlRewrite.push({ pattern: u.pattern, replacement: toInternal(u.replacement || ''),
+          code: u.type || '302', enableArg: u.when || '', comment: cm(u) });
+      }
+    });
+    (http.header_rewrite || []).forEach(function (h) {
+      var action = h.action === 'del' ? 'header-del' : h.action === 'add' ? 'header-add' : 'header-replace';
+      model.headerRewrite.push({ kind: h.phase || 'request', pattern: h.pattern, action: action,
+        header: h.name, value: toInternal(h.value || ''), enableArg: h.when || '', comment: cm(h) });
+    });
+    (http.body_rewrite || []).forEach(function (b) {
+      if (b.jq) {
+        model.bodyRewrite.push({ kind: b.phase || 'response', pattern: b.pattern,
+          jq: toInternal(b.jq), find: '', replace: '', enableArg: b.when || '', comment: cm(b) });
+      } else if (b.replace && b.replace.length) {
+        b.replace.forEach(function (pair) {
+          model.bodyRewrite.push({ kind: b.phase || 'response', pattern: b.pattern, jq: '',
+            find: pair[0], replace: toInternal(pair[1] || ''), enableArg: b.when || '', comment: cm(b) });
+        });
+      } else model.warnings.push('Pipe body_rewrite 未支持: ' + b.pattern);
+    });
+    (http.map_local || []).forEach(function (ml) {
+      model.jsonOps.push({ kind: 'response', pattern: ml.pattern, op: 'mock',
+        mockType: 'text', body: ml.body_base64 || ml.body || '', status: ml.status || 200,
+        base64: !!ml.body_base64,
+        headers: (ml.headers || []).map(function (p) { return { name: p[0], value: p[1] }; }),
+        path: '', value: '', expr: '',
+        rawArgs: '"text", `' + (ml.body || '') + '`, ' + (ml.status || 200),
+        enableArg: ml.when || '', comment: cm(ml) });
+    });
+    (layer.decrypt || meta.mitm || []).forEach(function (h) {
+      if (typeof h === 'string' && model.mitm.indexOf(h) < 0) model.mitm.push(h);
+    });
+    if (layer.dns && layer.dns.hosts) {
+      layer.dns.hosts.forEach(function (h) {
+        if (h && h.name && h.address) model.hosts.push(h.name + ' = ' + h.address);
+      });
+    }
+    if (/export\s+const\s+handlers/.test(text) || /export\s+function\s+configure/.test(text)) {
+      model.warnings.push('Pipe handlers/configure 为代码, 无法转译, 已省略');
+    }
+    model.sourceFormat = 'pipe';
+    return model;
+  }
+
   function parseModule(text, source, filename) {
     var fmt = source && source !== 'auto' ? source : detectFormat(text, filename);
     if (fmt === 'loon') return parseLoon(text);
     if (fmt === 'qx') return parseQx(text);
+    if (fmt === 'pipe') return parsePipe(text);
     return parseSurgeLike(text, fmt); // surge / shadowrocket
   }
 
@@ -1303,9 +1412,151 @@
     return { text: out.join('\n'), warnings: uniq };
   }
 
+
+  // ---------- 生成: Pipe (.pmod 原生模块) ----------
+  // meta/layer 声明式; 参数 -> meta.settings, 占位 {{name}}; 开关 -> when;
+  // 远程脚本无法在原生模块内运行, 以警告列出 (Pipe 可直接导入 Surge 模块跑脚本)
+  function pipeSub(s) { return String(s).replace(/\$\{(\w+)\}/g, '{{$1}}'); }
+  function emitPipe(model) {
+    var warnings = model.warnings.slice();
+    var args = model.args.slice();
+    var hasProxy = model.rules.some(function (r) { return r.policy === 'PROXY'; });
+    if (hasProxy && !args.some(function (a) { return a.name === 'proxy_policy'; })) {
+      args.unshift({ name: 'proxy_policy', kind: 'policy', default: 'REJECT', options: [] });
+    }
+    var settings = args.map(function (a) {
+      var s = { key: a.name, title: a.name };
+      if (a.kind === 'switch') { s.type = 'switch'; s.default = /^true$/i.test(a.default); }
+      else if (a.kind === 'select' && a.options && a.options.length) {
+        s.type = 'select'; s.options = a.options; s.default = a.default;
+      } else if (a.kind === 'policy') { s.type = 'policy'; s.default = a.default || 'REJECT'; }
+      else { s.type = 'text'; s.default = a.default || ''; }
+      return s;
+    });
+    function note(item, obj) {
+      if (item && item.comment && item.comment.length) {
+        obj.note = item.comment.map(function (c) { return c.replace(/^#\s?/, ''); }).join(' ');
+      }
+      if (item && item.enableArg) obj.when = item.enableArg;
+      return obj;
+    }
+    var layer = {}, http = {}, urlRewrite = [], headerRewrite = [], bodyRewrite = [], mapLocal = [];
+    if (model.rules.length) {
+      layer.rules = model.rules.map(function (r) {
+        var policy = r.policy === 'PROXY' ? '{{proxy_policy}}' : pipeSub(r.policy);
+        var line = ruleLineWithPolicy(r, policy);
+        if (r.enableArg || (r.comment && r.comment.length)) return note(r, { rule: line });
+        return line;
+      });
+    }
+    model.urlRewrite.forEach(function (u) {
+      var code = String(u.code || '').toLowerCase();
+      if (code === '302' || code === '307' || code === 'header') {
+        urlRewrite.push(note(u, { pattern: u.pattern, replacement: pipeSub(u.replacement), type: code }));
+      } else if (code === 'reject-dict' || code === 'reject-array' || code === 'reject-200' || code === 'reject-img') {
+        var body = code === 'reject-dict' ? '{}' : code === 'reject-array' ? '[]' : '';
+        var ml = { pattern: u.pattern, status: 200, headers: [['Content-Type', 'application/json']], body: body };
+        if (code === 'reject-img') {
+          ml.headers = [['Content-Type', 'image/gif']];
+          ml.body = ''; ml.body_base64 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+        }
+        mapLocal.push(note(u, ml));
+      } else { // reject 及其他
+        urlRewrite.push(note(u, { pattern: u.pattern, type: 'reject' }));
+      }
+    });
+    model.headerRewrite.forEach(function (h) {
+      var action = h.action === 'header-del' ? 'del' : h.action === 'header-add' ? 'add' : 'replace';
+      var o = { phase: h.kind, pattern: h.pattern, action: action, name: h.header };
+      if (action !== 'del') o.value = pipeSub(h.value || '');
+      headerRewrite.push(note(h, o));
+    });
+    model.bodyRewrite.forEach(function (b) {
+      if (b.jq) bodyRewrite.push(note(b, { phase: b.kind, pattern: b.pattern, jq: pipeSub(b.jq) }));
+      else bodyRewrite.push(note(b, { phase: b.kind, pattern: b.pattern, replace: [[b.find, pipeSub(b.replace)]] }));
+    });
+    model.jsonOps.forEach(function (op) {
+      if (op.op === 'mock') {
+        var ml = { pattern: op.pattern, status: op.status || 200,
+          headers: (op.headers || []).map(function (h) { return [h.name, h.value]; }) };
+        if (op.base64) ml.body_base64 = op.body || ''; else ml.body = pipeSub(op.body || '');
+        mapLocal.push(note(op, ml));
+      } else if (op.op === 'jq') {
+        bodyRewrite.push(note(op, { phase: op.kind, pattern: op.pattern, jq: pipeSub(op.expr || '') }));
+      } else if (op.op === 'delete' && op.paths && op.paths.length) {
+        bodyRewrite.push(note(op, { phase: op.kind, pattern: op.pattern,
+          jq: 'del(' + op.paths.map(pathToJq).join(', ') + ')' }));
+      } else if (op.op === 'replace' && op.paths && op.paths.length) {
+        var expr = op.paths.map(function (p, i) {
+          var v = (op.values || [])[i] !== undefined ? op.values[i] : op.value;
+          return pathToJq(p) + ' = ' + v;
+        }).join(' | ');
+        bodyRewrite.push(note(op, { phase: op.kind, pattern: op.pattern, jq: pipeSub(expr) }));
+      } else {
+        dropComments([op], model);
+        warnings.push('Pipe 原生模块不支持 ' + op.op + ' 操作, 已省略: ' + op.pattern);
+      }
+    });
+    if (urlRewrite.length) http.url_rewrite = urlRewrite;
+    if (headerRewrite.length) http.header_rewrite = headerRewrite;
+    if (bodyRewrite.length) http.body_rewrite = bodyRewrite;
+    if (mapLocal.length) http.map_local = mapLocal;
+    if (Object.keys(http).length) layer.http = http;
+    if (model.mitm.length) layer.decrypt = model.mitm.slice();
+    if (model.hosts.length) {
+      var hosts = [];
+      model.hosts.forEach(function (l) {
+        if (commentText(l)) { model.orphanComments.push(l); return; }
+        var m = l.match(/^(\S+)\s*=\s*(.+)$/);
+        if (m) hosts.push({ name: m[1], address: m[2].trim() });
+        else warnings.push('Pipe Host 映射未识别, 已省略: ' + l);
+      });
+      if (hosts.length) layer.dns = { hosts: hosts };
+    }
+    model.general.forEach(function (l) {
+      if (commentText(l)) model.orphanComments.push(l);
+      else warnings.push('Pipe 无对应 General 设置, 已省略: ' + l);
+    });
+    if (model.mapLocal.length) {
+      model.mapLocal.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+      warnings.push('Map Local 未识别行在 Pipe 已省略 ' + model.mapLocal.length + ' 条');
+    }
+    if (model.panel.length) {
+      model.panel.forEach(function (l) { if (commentText(l)) model.orphanComments.push(l); });
+      warnings.push('Panel 在 Pipe 需原生 handler, 已省略');
+    }
+    model.scripts.forEach(function (s) {
+      dropComments([s], model);
+      warnings.push('Pipe 原生模块不能运行远程脚本, 已省略脚本 ' + s.name +
+        (s.scriptPath ? ' (' + s.scriptPath + ')' : '') + '; 需要脚本请直接把原模块导入 Pipe');
+    });
+    var permissions = [];
+    if (layer.rules || layer.dns) permissions.push('routing');
+    if (layer.http || layer.decrypt) permissions.push('mitm');
+    var meta = { name: model.meta.name || 'Converted Module',
+      desc: model.meta.desc || '由 Converter 本地转译', permissions: permissions };
+    if (model.mitm.length) meta.mitm = model.mitm.slice();
+    if (settings.length) meta.settings = settings;
+    var out = ['// 由 Converter 本地转译为 Pipe 原生模块'];
+    model.headerComments.forEach(function (c) { out.push('// ' + c.replace(/^#\s?/, '')); });
+    if (model.meta.category) out.push('// 分类: ' + model.meta.category);
+    out.push('export const meta = ' + JSON.stringify(meta, null, 2) + ';');
+    out.push('');
+    out.push('export const layer = ' + JSON.stringify(layer, null, 2) + ';');
+    model.orphanComments.forEach(function (c) { out.push('// ' + c.replace(/^#\s?/, '')); });
+    var seen = {}, uniq = [];
+    warnings.forEach(function (w) { if (!seen[w]) { seen[w] = 1; uniq.push(w); } });
+    if (uniq.length) {
+      out.push('// --- Converter 警告 (' + uniq.length + ' 条) ---');
+      uniq.forEach(function (w) { out.push('// ' + w); });
+    }
+    return { text: out.join('\n') + '\n', warnings: uniq };
+  }
+
   function emitModule(model, target) {
     if (target === 'loon') return emitLoon(model);
     if (target === 'qx') return emitQx(model);
+    if (target === 'pipe') return emitPipe(model);
     return emitSurgeLike(model, target === 'shadowrocket' ? 'shadowrocket' : 'surge');
   }
 
@@ -1387,6 +1638,11 @@
           if (r.comment) orphans.push.apply(orphans, r.comment);
           if (warnings) warnings.push('QX filter 不支持规则类型 ' + r.type + ': ' + (r.raw || r.value));
         }
+      } else if (target === 'pipe') {
+        if (r.comment) r.comment.forEach(function (c) { lines.push(JSON.stringify(c)); });
+        if (r.raw) { lines.push(JSON.stringify(r.raw)); return; }
+        lines.push(JSON.stringify(r.type + (r.value ? ',' + r.value : '') + ',' + policy +
+          (r.extra.length ? ',' + r.extra.join(',') : '')));
       } else if (target === 'clash') {
         if (r.raw) { pushCommented(lines, r, '  - ' + r.raw); return; }
         pushCommented(lines, r, '  - ' + (r.type === 'FINAL' ? 'MATCH' : r.type) + (r.value ? ',' + r.value : '') + ',' + policy +
@@ -1401,6 +1657,7 @@
       }
     });
     if (target === 'clash') lines.unshift('payload:');
+    if (target === 'pipe') return '[\n' + lines.map(function (l) { return '  ' + l; }).join(',\n') + '\n]\n';
     if (orphans.length) lines.push.apply(lines, orphans);
     return lines.join('\n') + '\n';
   }
@@ -1422,7 +1679,7 @@
     }
     // type 直接命名目标格式时推断 target (兼容 Script Hub 式 type)
     var typeTarget = { 'surge-module': 'surge', 'loon-plugin': 'loon',
-      'qx-rewrite': 'qx', 'shadowrocket-module': 'shadowrocket' };
+      'qx-rewrite': 'qx', 'shadowrocket-module': 'shadowrocket', 'pipe-module': 'pipe' };
     if (!target && typeTarget[type]) target = typeTarget[type];
     if (!target) target = 'surge';
     var srcName = params.src ? String(params.src).split(/[?#]/)[0].split('/').pop() : '';
@@ -1535,7 +1792,7 @@
 '</style></head><body><div class="wrap">',
 '<p class="eyebrow">CONVERTER</p>',
 '<h1>本地互转器</h1>',
-'<p class="sub">Surge、Loon、Quantumult X、Shadowrocket 模块互转，规则集互转 Clash。转换在手机本地完成，链接每次拉取时实时跟随上游更新。</p>',
+'<p class="sub">Surge、Loon、Quantumult X、Shadowrocket、Pipe 模块互转，规则集互转 Clash。转换在手机本地完成，链接每次拉取时实时跟随上游更新。</p>',
 '<div class="card">',
 '<label for="src">源链接</label>',
 '<div class="field"><input id="src" type="url" placeholder="粘贴模块或规则集链接" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="clear" id="clear" aria-label="清除">×</button></div>',
@@ -1543,7 +1800,7 @@
 '<label>类型</label>',
 '<div class="seg" id="typeSeg"><button data-v="module" class="on">模块 / 重写</button><button data-v="rule-set">规则集</button></div>',
 '<label>源格式</label>',
-'<div class="pills" id="sourcePills"><button data-v="auto" class="on">自动识别</button><button data-v="surge">Surge</button><button data-v="loon">Loon</button><button data-v="qx">Quantumult X</button><button data-v="shadowrocket">Shadowrocket</button></div>',
+'<div class="pills" id="sourcePills"><button data-v="auto" class="on">自动识别</button><button data-v="surge">Surge</button><button data-v="loon">Loon</button><button data-v="qx">Quantumult X</button><button data-v="shadowrocket">Shadowrocket</button><button data-v="pipe">Pipe</button></div>',
 '</div>',
 '<div class="arrow"><span>↓</span></div>',
 '<div class="card">',
@@ -1553,6 +1810,7 @@
 '<button data-v="loon"><b>Loon</b><i>.plugin</i></button>',
 '<button data-v="qx"><b>Quantumult X</b><i>.conf</i></button>',
 '<button data-v="shadowrocket"><b>Shadowrocket</b><i>.module</i></button>',
+'<button data-v="pipe"><b>Pipe</b><i>.pmod</i></button>',
 '<button data-v="clash" id="clashBtn" disabled><b>Clash</b><i>.yaml · 仅规则集</i></button>',
 '</div>',
 '<div id="policyRow" class="hidden"><label for="policy">策略</label>',
@@ -1573,17 +1831,17 @@
 '</div><div id="toast">已复制</div><script>',
 'var $=function(id){return document.getElementById(id);};',
 'var state={type:"module",source:"auto",target:"surge",notify:"1"};',
-'var EXT={surge:".sgmodule",loon:".plugin",qx:".conf",shadowrocket:".module",clash:".yaml"};',
-'var NAMES={surge:"Surge",loon:"Loon",qx:"Quantumult X",shadowrocket:"Shadowrocket",clash:"Clash"};',
-'var TIPS={surge:"在 Surge 模块页订阅此链接，或直接导入。",loon:"在 Loon 插件页订阅此链接，或直接导入。",qx:"在 Quantumult X 以重写 / 分流资源订阅此链接，或直接导入。",shadowrocket:"在 Shadowrocket 模块页订阅此链接，或直接导入。",clash:"Clash 无一键导入，复制链接到配置的 rule-providers 引用。"};',
+'var EXT={surge:".sgmodule",loon:".plugin",qx:".conf",shadowrocket:".module",pipe:".pmod",clash:".yaml"};',
+'var NAMES={surge:"Surge",loon:"Loon",qx:"Quantumult X",shadowrocket:"Shadowrocket",pipe:"Pipe",clash:"Clash"};',
+'var TIPS={surge:"在 Surge 模块页订阅此链接，或直接导入。",loon:"在 Loon 插件页订阅此链接，或直接导入。",qx:"在 Quantumult X 以重写 / 分流资源订阅此链接，或直接导入。",shadowrocket:"在 Shadowrocket 模块页订阅此链接，或直接导入。",pipe:"在 Pipe 模块页以链接添加此地址，或复制链接导入。",clash:"Clash 无一键导入，复制链接到配置的 rule-providers 引用。"};',
 'function detect(src){var s=src.split("?")[0].toLowerCase();',
 'if(/\.plugin$/.test(s))return"Loon 插件";if(/\.sgmodule$/.test(s))return"Surge 模块";',
-'if(/\.module$/.test(s))return"Shadowrocket 模块";if(/\.(list|yaml|yml)$/.test(s))return"规则集";',
+'if(/\.module$/.test(s))return"Shadowrocket 模块";if(/\.pmod$/.test(s))return"Pipe 模块";if(/\.(list|yaml|yml)$/.test(s))return"规则集";',
 'if(/\.conf$/.test(s))return"Quantumult X 重写";return"";}',
 'function gen(){var src=$("src").value.trim(),type=state.type,target=state.target,source=state.source,policy=$("policy").value.trim(),modName=$("modName").value.trim(),modCategory=$("modCategory").value.trim();',
 'if(type==="module"&&target==="clash")target="surge";',
 'var name=(src.split("/").pop()||"converted").split("?")[0].replace(/\.[^.]+$/,"")||"converted";',
-'name+=type==="rule-set"?(target==="clash"?".yaml":".list"):EXT[target];',
+'name+=type==="rule-set"?(target==="clash"?".yaml":target==="pipe"?".json":".list"):EXT[target];',
 'var q="?type="+type+"&target="+target+(source!=="auto"?"&source="+source:"")+(type==="rule-set"&&policy?"&policy="+encodeURIComponent(policy):"")+(type==="module"&&modName?"&name="+encodeURIComponent(modName):"")+(type==="module"&&modCategory?"&category="+encodeURIComponent(modCategory):"")+"&notify="+state.notify;',
 'var link=src?("http://converter.hub/file/_start_/"+src+"/_end_/"+name+q):"";',
 'var out=$("out");out.textContent=link||"填入源链接后自动生成";out.className="out"+(link?" ready":"");',
@@ -1591,7 +1849,7 @@
 '$("copy").disabled=!link;$("import").disabled=!link;$("previewBtn").disabled=!link;',
 'if(link!==window.__lastLink){window.__lastLink=link;var pv=$("preview");pv.className="preview hidden";$("previewBody").innerHTML="";$("previewStats").textContent="";$("previewToggle").textContent="折叠";}',
 '$("import").textContent="导入 "+NAMES[target];',
-'$("import").style.display=target==="clash"?"none":"";',
+'$("import").style.display=(target==="clash"||target==="pipe")?"none":"";',
 '$("clear").className="clear"+(src?" show":"");',
 'var d=src&&source==="auto"?detect(src):"";',
 '$("hint").textContent=d?("已识别为 "+d):"";',
@@ -1756,11 +2014,11 @@
     var target = String(params.target || '').toLowerCase();
     if (!target) {
       var typeTarget = { 'surge-module': 'surge', 'loon-plugin': 'loon',
-        'qx-rewrite': 'qx', 'shadowrocket-module': 'shadowrocket' };
+        'qx-rewrite': 'qx', 'shadowrocket-module': 'shadowrocket', 'pipe-module': 'pipe' };
       target = typeTarget[String(params.type || '').toLowerCase()] || 'surge';
     }
     var labels = { surge: 'Surge', loon: 'Loon', qx: 'Quantumult X',
-      shadowrocket: 'Shadowrocket', clash: 'Clash' };
+      shadowrocket: 'Shadowrocket', pipe: 'Pipe', clash: 'Clash' };
     return labels[target] || target;
   }
   function sourceFileName(src) {
