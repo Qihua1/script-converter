@@ -1,3 +1,85 @@
+export const meta = {
+  name: "Converter (本地转换器)",
+  desc: "http://converter.hub/ 网页操作界面, /file/ 链接实时拉上游源文件在手机上互转 (Surge/Loon/QX/Shadowrocket/Pipe 模块互转, 规则集互转)。浏览器打开 http://converter.hub/ 使用。",
+  author: "Muse",
+  permissions: ["mitm", "network", "routing", "system"],
+  mitm: ["converter.hub", "*.converter.hub", "converter.local", "*.converter.local"],
+  connects: ["raw.githubusercontent.com", "github.com", "gist.githubusercontent.com", "*.githubusercontent.com", "gitlab.com"],
+  settings: [
+    { key: "notify", type: "switch", title: "失败通知", desc: "转换失败才弹通知, 成功不弹", default: true },
+  ],
+};
+
+export const layer = {
+  rules: [
+    "DOMAIN-SUFFIX,converter.hub,DIRECT",
+    "DOMAIN-SUFFIX,converter.local,DIRECT",
+  ],
+  dns: {
+    hosts: [
+      { name: "converter.hub", values: ["127.0.0.1"] },
+      { name: "*.converter.hub", values: ["127.0.0.1"] },
+      { name: "converter.local", values: ["127.0.0.1"] },
+      { name: "*.converter.local", values: ["127.0.0.1"] },
+    ],
+  },
+  http: {
+    force_hosts: ["converter.hub", "*.converter.hub", "converter.local", "*.converter.local"],
+  },
+  decrypt: ["converter.hub", "*.converter.hub", "converter.local", "*.converter.local"],
+};
+
+const HTML_HEADERS = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" };
+const TEXT_HEADERS = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" };
+
+export const handlers = {
+  converter: {
+    type: "request",
+    url: "^https?://converter\\.(hub|local)(/.*)?$",
+    body: "none",
+    timeoutMs: 120000,
+    async handle(request, pipe) {
+      const url = request.url;
+      if (C.isReloadUrl(url)) {
+        return new Response('<meta charset="UTF-8"><h1>Converter 已就绪</h1><p>访问 <a href="http://converter.hub/">converter.hub</a>。</p>', { status: 200, headers: HTML_HEADERS });
+      }
+      if (C.isFaviconUrl(url)) {
+        return new Response(C.FAVICON_SVG, { status: 200, headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400" } });
+      }
+      if (C.isIndexUrl(url)) {
+        return new Response(C.INDEX_HTML, { status: 200, headers: HTML_HEADERS });
+      }
+      const parsed = C.parseConverterUrl(url);
+      if (!parsed) {
+        return new Response('<meta charset="UTF-8"><h1>Converter: 路径不对</h1><p>操作界面在 <a href="http://converter.hub/">http://converter.hub/</a></p>', { status: 404, headers: HTML_HEADERS });
+      }
+      const fail = (status, msg) => {
+        if (pipe.settings.notify && !C.isPreviewRequest(parsed.params) && C.isNotifyEnabled(parsed.params)) {
+          try { pipe.notify({ title: "Converter", subtitle: "转换失败", body: msg }); } catch (e) {}
+        }
+        return new Response("# Converter " + msg + "\n# " + parsed.src, { status, headers: TEXT_HEADERS });
+      };
+      let data;
+      try {
+        const resp = await fetch(parsed.src, { timeout: 60000, headers: { "User-Agent": "converter/2.0.0" } });
+        data = await resp.text();
+        if (!data) return fail(502, "拉取源文件失败: empty");
+      } catch (e) {
+        return fail(502, "拉取源文件失败: " + (e && e.message || e));
+      }
+      try {
+        const params = parsed.params;
+        params.filename = parsed.filename;
+        params.src = parsed.src;
+        const result = C.convert(data, params);
+        return new Response(result.text, { status: 200, headers: TEXT_HEADERS });
+      } catch (e) {
+        return fail(500, "转换异常: " + (e && e.message || e));
+      }
+    },
+  },
+};
+
 // Converter (本地转换器) - Pipe 原生模块
 // 浏览器打开 http://converter.hub/ 使用; /file/_start_/<源URL>/_end_/<文件名>?type=&target= 实时转换。
 // 内嵌 converter.js 转换逻辑 (自包含, 随模块更新); 源文件经 fetch 拉取。
@@ -2102,85 +2184,3 @@ const __converterModule = { exports: {} };
 })(__converterModule, __converterModule.exports);
 const C = __converterModule.exports;
 
-export const meta = {
-  name: "Converter (本地转换器)",
-  desc: "http://converter.hub/ 网页操作界面, /file/ 链接实时拉上游源文件在手机上互转 (Surge/Loon/QX/Shadowrocket/Pipe 模块互转, 规则集互转)。浏览器打开 http://converter.hub/ 使用。",
-  author: "Muse",
-  category: "工具",
-  permissions: ["mitm", "network", "routing", "system"],
-  mitm: ["converter.hub", "*.converter.hub", "converter.local", "*.converter.local"],
-  connects: ["*"],
-  settings: [
-    { key: "notify", type: "switch", title: "失败通知", desc: "转换失败才弹通知, 成功不弹", default: true },
-  ],
-};
-
-export const layer = {
-  rules: [
-    "DOMAIN-SUFFIX,converter.hub,DIRECT",
-    "DOMAIN-SUFFIX,converter.local,DIRECT",
-  ],
-  dns: {
-    hosts: [
-      { name: "converter.hub", values: ["127.0.0.1"] },
-      { name: "*.converter.hub", values: ["127.0.0.1"] },
-      { name: "converter.local", values: ["127.0.0.1"] },
-      { name: "*.converter.local", values: ["127.0.0.1"] },
-    ],
-  },
-  http: {
-    force_hosts: ["converter.hub", "*.converter.hub", "converter.local", "*.converter.local"],
-  },
-  decrypt: ["converter.hub", "*.converter.hub", "converter.local", "*.converter.local"],
-};
-
-const HTML_HEADERS = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" };
-const TEXT_HEADERS = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" };
-
-export const handlers = {
-  converter: {
-    type: "request",
-    url: "^https?://converter\\.(hub|local)(/|\\?|$)",
-    body: "none",
-    timeoutMs: 120000,
-    async handle(request, pipe) {
-      const url = request.url;
-      if (C.isReloadUrl(url)) {
-        return new Response('<meta charset="UTF-8"><h1>Converter 已就绪</h1><p>访问 <a href="http://converter.hub/">converter.hub</a>。</p>', { status: 200, headers: HTML_HEADERS });
-      }
-      if (C.isFaviconUrl(url)) {
-        return new Response(C.FAVICON_SVG, { status: 200, headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400" } });
-      }
-      if (C.isIndexUrl(url)) {
-        return new Response(C.INDEX_HTML, { status: 200, headers: HTML_HEADERS });
-      }
-      const parsed = C.parseConverterUrl(url);
-      if (!parsed) {
-        return new Response('<meta charset="UTF-8"><h1>Converter: 路径不对</h1><p>操作界面在 <a href="http://converter.hub/">http://converter.hub/</a></p>', { status: 404, headers: HTML_HEADERS });
-      }
-      const fail = (status, msg) => {
-        if (pipe.settings.notify && !C.isPreviewRequest(parsed.params) && C.isNotifyEnabled(parsed.params)) {
-          try { pipe.notify({ title: "Converter", subtitle: "转换失败", body: msg }); } catch (e) {}
-        }
-        return new Response("# Converter " + msg + "\n# " + parsed.src, { status, headers: TEXT_HEADERS });
-      };
-      let data;
-      try {
-        const resp = await fetch(parsed.src, { timeout: 60000, headers: { "User-Agent": "converter/2.0.0" } });
-        data = await resp.text();
-        if (!data) return fail(502, "拉取源文件失败: empty");
-      } catch (e) {
-        return fail(502, "拉取源文件失败: " + (e && e.message || e));
-      }
-      try {
-        const params = parsed.params;
-        params.filename = parsed.filename;
-        params.src = parsed.src;
-        const result = C.convert(data, params);
-        return new Response(result.text, { status: 200, headers: TEXT_HEADERS });
-      } catch (e) {
-        return fail(500, "转换异常: " + (e && e.message || e));
-      }
-    },
-  },
-};
