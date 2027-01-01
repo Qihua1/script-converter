@@ -4,6 +4,8 @@
 #!tag=工具
 #!homepage=https://github.com/Qihua1/script-converter
 #!openurl=http://converter.hub/
+#!permissions=network,mitm,system
+#!connects=raw.githubusercontent.com,github.com,gist.githubusercontent.com,gitlab.com
 
 [Argument]
 notify = switch,true,type=boolean,tag=失败通知,desc=转换失败时弹系统通知, 成功不弹 (关掉失败也不弹)
